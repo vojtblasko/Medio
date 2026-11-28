@@ -3586,18 +3586,23 @@ final class BrowsingPreferencesRegressionTests: XCTestCase {
         let store = OnlineAccessStore(defaults: defaults)
         XCTAssertTrue(OnlineFeature.allCases.allSatisfy { !store.allows($0) })
         store.masterEnabled = true
-        XCTAssertTrue(OnlineFeature.allCases.filter { $0 != .albumInformation }.allSatisfy { store.allows($0) })
-        XCTAssertFalse(store.allows(.albumInformation))
+        XCTAssertEqual(Set(OnlineFeature.allCases.filter { store.allows($0) }), [.lyricsLookup, .mediaAnalysis])
         XCTAssertNil(defaults.object(forKey: "medio.online.disabledFeatures"))
+        store.categoriesEnabled = true
+        store.artistImagesEnabled = true
+        XCTAssertEqual(Set(OnlineFeature.allCases.filter { store.allows($0) }), Set(OnlineFeature.allCases).subtracting([.albumInformation]))
         store.record(bytes: 1234, for: .artistLookup)
         store.record(bytes: 4321, for: .imageMetadata)
         let restored = OnlineAccessStore(defaults: defaults)
         XCTAssertEqual(restored.transferredBytes[OnlineFeature.artistLookup.rawValue], 1234)
         XCTAssertEqual(restored.transferredBytes[OnlineFeature.imageMetadata.rawValue], 4321)
-        XCTAssertFalse(restored.allows(.imageDownloads))
+        XCTAssertTrue(OnlineFeature.allCases.allSatisfy { !restored.allows($0) })
+        restored.masterEnabled = true
+        XCTAssertTrue(restored.allows(.recordingCategories))
+        XCTAssertTrue(restored.allows(.imageDownloads))
         restored.resetUsage()
         XCTAssertTrue(restored.transferredBytes.isEmpty)
-        XCTAssertFalse(restored.allows(.imageDownloads))
+        XCTAssertTrue(restored.allows(.imageDownloads))
     }
 }
 
@@ -4147,8 +4152,18 @@ final class SharingAudioPreparationTests: XCTestCase {
         XCTAssertTrue(stride(from: 0, to: bytes.count, by: 4).contains { bytes[$0] > 100 && bytes[$0 + 1] > 100 && bytes[$0 + 2] > 100 }, "Captioned frames must contain visible glyphs")
         let videoService = AudioPlaybackService()
         await videoService.setQueue([MediaItem(id: source.path, title: "Movie", isVideo: true)], startAt: 0)
+        let originalItem = try XCTUnwrap(videoService.videoPlayer.currentItem)
+        for _ in 0..<200 {
+            guard originalItem.status == .unknown else { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(originalItem.status, .readyToPlay)
         await videoService.seek(toMs: 1000)
+        XCTAssertTrue(videoService.videoPlayer.currentItem === originalItem, "Discovering no sidecar tracks must keep the initial item")
+        XCTAssertEqual(videoService.videoPlayer.currentTime().seconds, 1, accuracy: 0.1)
         try await videoService.applyVideoPreferences(path: source.path, preferences: VideoFilePreferences(tracks: [importedAudio], audioID: importedAudio.id))
+        let replacementItem = try XCTUnwrap(videoService.videoPlayer.currentItem)
+        XCTAssertFalse(replacementItem === originalItem, "Selecting alternate audio must replace the item")
         XCTAssertEqual(videoService.videoPlayer.currentTime().seconds, 1, accuracy: 0.1)
         XCTAssertEqual(videoService.videoPlayer.rate, 0)
         XCTAssertEqual(videoService.bufferedPlayerItemCount, 1)
@@ -4465,9 +4480,18 @@ final class RecordingLookupTests: XCTestCase {
     }
 
     func testAlbumGenresAndCompositionTagsAreFetchedAndAttributed() async throws {
-        let permission = OnlineAccessStore.shared.masterEnabled
-        OnlineAccessStore.shared.masterEnabled = true
-        defer { OnlineAccessStore.shared.masterEnabled = permission }
+        let access = OnlineAccessStore.shared
+        let masterEnabled = access.masterEnabled
+        let backgroundAnalysisEnabled = access.backgroundAnalysisEnabled
+        let categoriesEnabled = access.categoriesEnabled
+        access.backgroundAnalysisEnabled = true
+        access.categoriesEnabled = true
+        access.masterEnabled = true
+        defer {
+            access.masterEnabled = masterEnabled
+            access.backgroundAnalysisEnabled = backgroundAnalysisEnabled
+            access.categoriesEnabled = categoriesEnabled
+        }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [RecordingFixtureProtocol.self]
         let session = URLSession(configuration: config)

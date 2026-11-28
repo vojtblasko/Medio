@@ -81,13 +81,14 @@ final class AudioPlaybackService: NSObject, ObservableObject, PlaybackService, P
     private weak var preparedVideoItem: AVPlayerItem?
     private var videoSelectionGeneration = 0
     private var sidecarDiscoveryTask: Task<Void, Never>?
-    private func discoverMovieSidecars(path: String) {
+    private func discoverMovieSidecars(path: String, appliedPreferences: VideoFilePreferences? = nil) {
         sidecarDiscoveryTask?.cancel()
         sidecarDiscoveryTask = Task { [weak self] in
             let preferences = await MovieSidecarTracks.prepare(path: path)
             guard let self, !Task.isCancelled, self.currentItemID == path else { return }
             if self.directVideo.identity == path { self.directVideo.apply(preferences) }
-            else if let current = self.player.currentItem,
+            else if let appliedPreferences, preferences != appliedPreferences,
+                    let current = self.player.currentItem,
                     self.playerItemIndices[ObjectIdentifier(current)] == self.currentIndex {
                 do { try await self.applyVideoPreferences(path: path, preferences: preferences) }
                 catch { AppLog.files.notice("Movie sidecars: \(error.localizedDescription, privacy: .private)") }
@@ -1006,12 +1007,13 @@ private extension AudioPlaybackService {
             videoPreparationError = nil
             do {
                 let id = UUID()
-                let work = Task { @MainActor in try await VideoPlaybackItem.item(path: item.id, preferences: VideoFilePreferences.load(item.id), sourceURL: url) }
+                let preferences = VideoFilePreferences.load(item.id)
+                let work = Task { @MainActor in try await VideoPlaybackItem.item(path: item.id, preferences: preferences, sourceURL: url) }
                 videoPreparationTasks[id] = work
                 defer { videoPreparationTasks[id] = nil }
                 let result = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
                 preparedVideoItem = result
-                discoverMovieSidecars(path: item.id)
+                discoverMovieSidecars(path: item.id, appliedPreferences: preferences)
                 return result
             } catch is CancellationError { return AVPlayerItem(url: URL(string: "medio-unavailable://cancelled-video")!) }
             catch { videoPreparationError = error.localizedDescription; AppLog.playback.error("Video preparation: \(error.localizedDescription, privacy: .private)") }
