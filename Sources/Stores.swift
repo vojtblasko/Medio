@@ -4,6 +4,17 @@ import SwiftUI
 
 // MARK: - Domain models (minimal for view-model wiring)
 
+enum FavoriteSymbolStyle: String, CaseIterable, Identifiable {
+    case like, heart
+    static let storageKey = "medio.favorites.symbol"
+    var id: String { rawValue }
+    var title: String { self == .like ? String(localized: "Like") : String(localized: "Heart") }
+    func symbol(selected: Bool = false) -> String {
+        (self == .like ? "hand.thumbsup" : "heart") + (selected ? ".fill" : "")
+    }
+    static var current: Self { Self(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .like }
+}
+
 enum FileBrowserViewStyle: String {
     case icons
     case list
@@ -36,6 +47,8 @@ struct MediaItem: Hashable, Identifiable {
     var genre: String? = nil
     var year: String? = nil
     var isVideo: Bool
+    var durationMs: Int? = nil
+    var isMoviePresentation: Bool { VideoFilePreferences.load(id).movieOverride ?? (isVideo && VideoFilePreferences.load(id).isMovie(durationMs: durationMs)) }
 }
 
 extension Notification.Name {
@@ -86,6 +99,11 @@ struct FileInfo: Hashable, Identifiable, Codable, Sendable {
     var fileSizeBytes: Int? = nil
     var typeIdentifier: String? = nil
     var localizedTypeDescription: String? = nil
+    var musicDetails: [String: String]? = nil
+    var musicMetadataVersion: Int? = nil
+    var embeddedMetadataFields: Set<String>? = nil
+    var isAudioOnly: Bool? = nil
+    var stems: StemsContainer? = nil
 
     enum FileType: String, Sendable {
         case folder = "Folder"
@@ -101,6 +119,9 @@ struct FileInfo: Hashable, Identifiable, Codable, Sendable {
         }
 
         let fileExtension = URL(fileURLWithPath: id).pathExtension.lowercased()
+        if stems != nil || isAudioOnly == true || (isAudioOnly == nil && StemsFile.isCandidate(URL(fileURLWithPath: id))) {
+            return .music
+        }
         if FileMetadataReader.videoExtensions.contains(fileExtension) {
             return .video
         }
@@ -151,6 +172,11 @@ struct FileInfo: Hashable, Identifiable, Codable, Sendable {
         case composer
         case trackNumber
         case discNumber
+        case musicDetails
+        case musicMetadataVersion
+        case embeddedMetadataFields
+        case isAudioOnly
+        case stems
         case contentCreationDate
         case fileCreationDate
         case fileModificationDate
@@ -158,11 +184,13 @@ struct FileInfo: Hashable, Identifiable, Codable, Sendable {
         case typeIdentifier
         case localizedTypeDescription
     }
+    var isMoviePresentation: Bool { VideoFilePreferences.load(id).movieOverride ?? (fileType == .video && VideoFilePreferences.load(id).isMovie(durationMs: durationMs)) }
+
 }
 
 enum MedioShadowFolder {
     static let favoritesID = "medio://shadow/favorites"
-    static let favoritesName = "Favorites"
+    static var favoritesName: String { String(localized: "Favorites") }
 
     static var favorites: FileInfo {
         FileInfo(
@@ -401,9 +429,19 @@ struct LibraryStorageScanSummary: Equatable, Sendable {
 
 // MARK: - Stores
 
+enum LibraryLoadState: Equatable, Sendable {
+    case loading
+    case updating
+    case ready
+    case empty
+    case failed
+}
+
 @MainActor
 final class LibraryStore: ObservableObject {
     @Published var isLoading: Bool = false
+    @Published private(set) var loadState: LibraryLoadState = .loading
+    @Published private(set) var hasLoadedSnapshot = false
     @Published private(set) var loadingProgress: LibraryScanProgress?
     @Published var allItems: [FileInfo] = []
     @Published var homeItems: [FileInfo] = []
@@ -418,8 +456,11 @@ final class LibraryStore: ObservableObject {
 
     private var didStart: Bool = false
     private var refreshGeneration: UInt64 = 0
+    private var refreshTask: Task<Void, Never>?
+    private var lastSuccessfulRefreshAt: Date?
     private var favoritesObserver: NSObjectProtocol? = nil
     private var metadataOverridesObserver: NSObjectProtocol? = nil
+    private var metadataReindexTask: Task<Void, Never>?
 
     init() {
         // no superclass to call; ObservableObject is a protocol
@@ -439,18 +480,13 @@ final class LibraryStore: ObservableObject {
         metadataOverridesObserver = NotificationCenter.default.addObserver(forName: .medioVisualMetadataOverridesDidChange, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             Task { @MainActor in
-                guard !self.allItems.isEmpty else { return }
-                let items = self.allItems
-                let index = await Task.detached(priority: .utility) {
-                    BuildLibraryIndexUseCase().execute(items)
-                }.value
-                guard self.allItems == items else { return }
-                self.apply(index)
+                self.scheduleMetadataReindex()
             }
         }
     }
 
     deinit {
+        metadataReindexTask?.cancel()
         if let obs = favoritesObserver { NotificationCenter.default.removeObserver(obs) }
         if let obs = metadataOverridesObserver { NotificationCenter.default.removeObserver(obs) }
     }
@@ -466,11 +502,17 @@ final class LibraryStore: ObservableObject {
         guard !didStart else { return }
         didStart = true
         loadedCachedSnapshotOnLaunch = false
+        let generation = refreshGeneration
+        beginLoading()
+        defer {
+            if generation == refreshGeneration { endLoading() }
+        }
 
         let indexer = BuildLibraryIndexUseCase()
         let cached = await Task.detached(priority: .userInitiated) {
             dataSource.loadCachedItems()
         }.value
+        guard generation == refreshGeneration else { return }
 
         if let cached {
             let cachedIndex = await Task.detached(priority: .userInitiated) {
@@ -479,9 +521,13 @@ final class LibraryStore: ObservableObject {
             let cachedDate = await Task.detached(priority: .utility) {
                 dataSource.cachedSnapshotDate()
             }.value
+            guard generation == refreshGeneration else { return }
 
             loadedCachedSnapshotOnLaunch = true
             apply(cachedIndex)
+            hasLoadedSnapshot = true
+            // An empty cache still needs verification before reporting an empty library.
+            loadState = homeItems.isEmpty && librarySongs.isEmpty ? .loading : .ready
             recordStorageScanSummary(
                 for: cachedIndex,
                 refreshedAt: cachedDate ?? Date()
@@ -490,16 +536,17 @@ final class LibraryStore: ObservableObject {
             return
         }
 
-        beginLoading()
-        defer { endLoading() }
-
         do {
-            let fresh = try await scanUseCase.execute(progress: loadingProgressHandler())
+            let fresh = try await scanUseCase.execute(progress: loadingProgressHandler(for: generation))
+            guard generation == refreshGeneration else { return }
             apply(fresh)
             recordStorageScanSummary(for: fresh)
+            markSuccessfulRefresh()
             preloadArtwork(for: fresh.songs)
         } catch {
+            guard generation == refreshGeneration else { return }
             lastStorageScanError = error.localizedDescription
+            loadState = .failed
         }
     }
 
@@ -507,6 +554,32 @@ final class LibraryStore: ObservableObject {
         refreshGeneration &+= 1
         let generation = refreshGeneration
         beginLoading()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRefresh(scanUseCase: scanUseCase, generation: generation)
+        }
+        refreshTask = task
+        await task.value
+        if generation == refreshGeneration { refreshTask = nil }
+    }
+
+    /// Lifecycle refreshes share active work and throttle only after a successful scan.
+    /// Cached launches and failed scans always get a new verification attempt.
+    func refreshIfNeeded(scanUseCase: ScanLibraryUseCase, minimumInterval: TimeInterval = 5) async {
+        if let refreshTask {
+            await refreshTask.value
+            return
+        }
+        guard !isLoading else { return }
+        if !loadedCachedSnapshotOnLaunch, lastStorageScanError == nil,
+           let lastSuccessfulRefreshAt,
+           Date().timeIntervalSince(lastSuccessfulRefreshAt) < max(0, minimumInterval) {
+            return
+        }
+        await refresh(scanUseCase: scanUseCase)
+    }
+
+    private func performRefresh(scanUseCase: ScanLibraryUseCase, generation: UInt64) async {
         defer {
             if generation == refreshGeneration { endLoading() }
         }
@@ -520,16 +593,20 @@ final class LibraryStore: ObservableObject {
             loadedCachedSnapshotOnLaunch = false
             apply(fresh)
             recordStorageScanSummary(for: fresh)
+            markSuccessfulRefresh()
             retryArtworkForNewOrChangedSongs(in: fresh.songs, previousArtworkFingerprints: previousArtworkFingerprints)
         } catch {
             guard generation == refreshGeneration else { return }
             lastStorageScanError = error.localizedDescription
-            AppLog.library.error("Library refresh failed: \(error.localizedDescription, privacy: .public)")
+            loadState = .failed
+            AppLog.library.error("Library refresh failed: \(error.localizedDescription, privacy: .private)")
         }
     }
 
     private func beginLoading() {
+        loadState = hasLoadedSnapshot || !allItems.isEmpty || !homeItems.isEmpty ? .updating : .loading
         isLoading = true
+        lastStorageScanError = nil
         loadingProgress = LibraryScanProgress(
             phase: .preparing,
             completedItemCount: 0,
@@ -540,6 +617,33 @@ final class LibraryStore: ObservableObject {
     private func endLoading() {
         loadingProgress = nil
         isLoading = false
+    }
+
+    private func markSuccessfulRefresh() {
+        hasLoadedSnapshot = true
+        loadedCachedSnapshotOnLaunch = false
+        lastSuccessfulRefreshAt = Date()
+        loadState = homeItems.isEmpty && librarySongs.isEmpty ? .empty : .ready
+    }
+
+    private func scheduleMetadataReindex() {
+        metadataReindexTask?.cancel()
+        guard !allItems.isEmpty else { return }
+        let items = allItems
+        let generation = refreshGeneration
+        metadataReindexTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+            let worker = Task.detached(priority: .utility) { BuildLibraryIndexUseCase().execute(items) }
+            let index = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+            guard !Task.isCancelled, let self, self.refreshGeneration == generation,
+                  self.allItems == items else { return }
+            self.apply(index)
+            self.metadataReindexTask = nil
+        }
     }
 
     private func loadingProgressHandler(for generation: UInt64? = nil) -> LibraryScanProgressHandler {
@@ -674,7 +778,7 @@ final class LibraryStore: ObservableObject {
         } catch {
             favorites = []
             favoriteAddedDates = [:]
-            AppLog.persistence.error("Favorites could not be loaded: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Favorites could not be loaded: \(error.localizedDescription, privacy: .private)")
         }
     }
 
@@ -683,7 +787,7 @@ final class LibraryStore: ObservableObject {
             favorites = try await favoritesRepository.setFavorite(path, isFavorite: isFavorite)
             favoriteAddedDates = try await favoritesRepository.loadFavoriteAddedDates()
         } catch {
-            AppLog.persistence.error("Favorite change could not be persisted: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Favorite change could not be persisted: \(error.localizedDescription, privacy: .private)")
             // Best-effort: keep local value if persistence fails.
             if isFavorite {
                 favorites.insert(path)
@@ -693,6 +797,7 @@ final class LibraryStore: ObservableObject {
                 favoriteAddedDates.removeValue(forKey: path)
             }
         }
+        if !favorites.contains(path), RemoteMediaIdentity(path) != nil { RemoteFavoriteStore.shared.remove(path) }
     }
 
     func toggleFavorite(_ path: String, favoritesRepository: FavoritesRepository) async {
@@ -705,19 +810,44 @@ final class LibraryStore: ObservableObject {
 }
 
 @MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var value = PlaybackState()
+}
+
+@MainActor
+final class PlaybackSpectrum: ObservableObject {
+    @Published var levels = PlaybackAudioLevels.resting
+}
+
+@MainActor
 final class PlaybackStore: ObservableObject {
     @Published var nowPlaying: MediaItem? = nil
     @Published var queue: [MediaItem] = [] { didSet { updatePastQueueItems() } }
     @Published private(set) var pastQueueItemIDs: Set<String> = []
     @Published var isPlaying: Bool = false
-    @Published var audioLevels: [Double] = PlaybackAudioLevels.resting
+    let spectrum = PlaybackSpectrum()
+    let clock = PlaybackClock()
+    var audioLevels: [Double] {
+        get { spectrum.levels }
+        set { if spectrum.levels != newValue { spectrum.levels = newValue } }
+    }
     private(set) var positionMs: Int = 0
     private(set) var durationMs: Int? = nil
     @Published var currentIndex: Int? = nil { didSet { updatePastQueueItems() } }
 
     /// Back-compat for existing view models.
-    @Published var playback: PlaybackState = PlaybackState() {
-        didSet { if playback.queueIndex != oldValue.queueIndex { updatePastQueueItems() } }
+    var playback: PlaybackState {
+        get { clock.value }
+        set {
+            let old = clock.value
+            guard old != newValue else { return }
+            // Clock ticks belong to progress/lyrics subscribers, never the library tree.
+            if old.isPlaying != newValue.isPlaying || old.repeatMode != newValue.repeatMode || old.shuffleEnabled != newValue.shuffleEnabled || old.queueIndex != newValue.queueIndex || old.durationMs != newValue.durationMs {
+                objectWillChange.send()
+            }
+            clock.value = newValue
+            if old.queueIndex != newValue.queueIndex { updatePastQueueItems() }
+        }
     }
 
     private func updatePastQueueItems() {
@@ -845,6 +975,7 @@ enum NowPlayingBackgroundMode: Int, Hashable, CaseIterable {
     case dynamic = 0
     case albumThemed = 1
     case custom = 2
+    case liquid = 3
 }
 
 enum HomeSortBy: Int, Hashable, CaseIterable {
@@ -1039,6 +1170,27 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    @Published var priorityBackgroundDimming: [String: Bool] = [:] {
+        didSet { defaults.set(priorityBackgroundDimming, forKey: "medio.priorityBackgroundDimming") }
+    }
+    @Published var priorityBackgroundEnabled: [String: Bool] = [:] {
+        didSet { defaults.set(priorityBackgroundEnabled, forKey: "medio.priorityBackgroundEnabled") }
+    }
+    @Published var priorityFolderEnabled: [String: Bool] = [:] {
+        didSet { defaults.set(priorityFolderEnabled, forKey: "medio.priorityFolderEnabled") }
+    }
+    func showsPriorityBackground(_ slot: Int) -> Bool {
+        priorityBackgroundEnabled[String(slot)] ?? (prioritySlotArtworkPath(at: slot) != nil)
+    }
+    func showsPriorityFolder(_ slot: Int) -> Bool { priorityFolderEnabled[String(slot)] ?? true }
+    func priorityBackgroundIsDimmed(at slot: Int) -> Bool {
+        guard let path = prioritySlotArtworkPath(at: slot) else { return true }
+        return priorityBackgroundDimming[path] ?? true
+    }
+    func setPriorityBackgroundDimmed(_ dimmed: Bool, at slot: Int) {
+        guard let path = prioritySlotArtworkPath(at: slot) else { return }
+        priorityBackgroundDimming[path] = dimmed
+    }
     @Published var priorityFoldersCount: Int = 4 {
         didSet {
             let clamped = min(10, max(0, priorityFoldersCount))
@@ -1138,6 +1290,9 @@ final class SettingsStore: ObservableObject {
         preferencesRepository: PreferencesRepository? = nil
     ) {
         self.defaults = defaults
+        priorityBackgroundEnabled = defaults.dictionary(forKey: "medio.priorityBackgroundEnabled") as? [String: Bool] ?? [:]
+        priorityFolderEnabled = defaults.dictionary(forKey: "medio.priorityFolderEnabled") as? [String: Bool] ?? [:]
+        priorityBackgroundDimming = defaults.dictionary(forKey: "medio.priorityBackgroundDimming") as? [String: Bool] ?? [:]
         self.preferencesRepository = preferencesRepository
             ?? UserDefaultsPreferencesRepository(storage: SettingsDefaultsStorage(defaults))
         isLoadingPrioritySettings = true
@@ -1145,7 +1300,7 @@ final class SettingsStore: ObservableObject {
         do {
             persistedSnapshot = try SettingsPersistence.load(from: defaults)
         } catch {
-            AppLog.persistence.error("Stored settings could not be decoded: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Stored settings could not be decoded: \(error.localizedDescription, privacy: .private)")
             defaults.removeObject(forKey: SettingsPersistence.key)
             persistedSnapshot = nil
         }
@@ -1252,11 +1407,13 @@ final class SettingsStore: ObservableObject {
 
     func isPrioritySlotImageOnly(_ slot: Int) -> Bool {
         guard let key = prioritySlotKey(for: slot) else { return false }
-        return prioritySlotImageOnlyKeys.contains(key) && prioritySlotArtworkPaths[key] != nil
+        return !showsPriorityFolder(slot) && prioritySlotArtworkPaths[key] != nil
     }
 
     func setPrioritySlotImageOnly(_ isImageOnly: Bool, at slot: Int) {
         guard let key = prioritySlotKey(for: slot) else { return }
+        priorityFolderEnabled[String(slot)] = !isImageOnly
+        if isImageOnly { priorityBackgroundEnabled[String(slot)] = true }
         var updated = prioritySlotImageOnlyKeys
         if isImageOnly {
             updated.insert(key)
@@ -1268,6 +1425,8 @@ final class SettingsStore: ObservableObject {
     }
 
     func resetPrioritySlot(at slot: Int) {
+        priorityBackgroundEnabled.removeValue(forKey: String(slot))
+        priorityFolderEnabled.removeValue(forKey: String(slot))
         clearPriorityFolder(at: slot)
         setPrioritySlotArtworkPath(nil, at: slot)
         setPrioritySlotImageOnly(false, at: slot)
@@ -1277,6 +1436,10 @@ final class SettingsStore: ObservableObject {
         guard slot >= 0, slot < priorityFolderPaths.count else { return }
         normalizePrioritySlots()
         var updatedPaths = priorityFolderPaths
+        for index in slot..<priorityFolderPaths.count {
+            priorityBackgroundEnabled[String(index)] = priorityBackgroundEnabled[String(index + 1)]
+            priorityFolderEnabled[String(index)] = priorityFolderEnabled[String(index + 1)]
+        }
         updatedPaths.remove(at: slot)
         let updatedCount = max(0, priorityFoldersCount - 1)
         priorityFolderPaths = updatedPaths
@@ -1358,7 +1521,7 @@ final class SettingsStore: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
-                AppLog.persistence.error("Settings could not be saved: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Settings could not be saved: \(error.localizedDescription, privacy: .private)")
             }
         }
     }
@@ -1369,7 +1532,7 @@ final class SettingsStore: ObservableObject {
         do {
             try await preferencesRepository.saveSettings(SettingsSnapshot.fromStore(self))
         } catch {
-            AppLog.persistence.error("Settings could not be flushed: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Settings could not be flushed: \(error.localizedDescription, privacy: .private)")
         }
     }
 }

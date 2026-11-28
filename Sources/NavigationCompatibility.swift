@@ -9,7 +9,25 @@ private struct MedioRootContentWidthKey: EnvironmentKey {
     static let defaultValue: CGFloat = 390
 }
 
+private struct MedioPriorityCardAspectRatioKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+struct MedioPriorityCardAspectRatioPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next.isFinite, next > 0 { value = next }
+    }
+}
+
 extension EnvironmentValues {
+    var medioPriorityCardAspectRatio: CGFloat? {
+        get { self[MedioPriorityCardAspectRatioKey.self] }
+        set { self[MedioPriorityCardAspectRatioKey.self] = newValue }
+    }
+
     var medioRootContentWidth: CGFloat {
         get { self[MedioRootContentWidthKey.self] }
         set { self[MedioRootContentWidthKey.self] = newValue }
@@ -21,25 +39,40 @@ extension EnvironmentValues {
     }
 }
 
-struct CompatibleContentUnavailableView<Description: View>: View {
+struct CompatibleContentUnavailableView<Description: View, Actions: View>: View {
     private let title: String
     private let systemImage: String
     private let description: Description
+    private let actions: Actions
 
-    init(_ title: String, systemImage: String) where Description == EmptyView {
+    init(_ title: String, systemImage: String) where Description == EmptyView, Actions == EmptyView {
         self.title = title
         self.systemImage = systemImage
         self.description = EmptyView()
+        self.actions = EmptyView()
     }
 
     init(
         _ title: String,
         systemImage: String,
         @ViewBuilder description: () -> Description
+    ) where Actions == EmptyView {
+        self.title = title
+        self.systemImage = systemImage
+        self.description = description()
+        self.actions = EmptyView()
+    }
+
+    init(
+        _ title: String,
+        systemImage: String,
+        @ViewBuilder description: () -> Description,
+        @ViewBuilder actions: () -> Actions
     ) {
         self.title = title
         self.systemImage = systemImage
         self.description = description()
+        self.actions = actions()
     }
 
     var body: some View {
@@ -47,7 +80,9 @@ struct CompatibleContentUnavailableView<Description: View>: View {
             ContentUnavailableView {
                 Label(title, systemImage: systemImage)
             } description: {
-                description
+                description.multilineTextAlignment(.center)
+            } actions: {
+                actions
             }
         } else {
             VStack(spacing: 8) {
@@ -57,10 +92,13 @@ struct CompatibleContentUnavailableView<Description: View>: View {
                 Text(title)
                     .font(.headline)
                     .foregroundStyle(.primary)
-                description
+                VStack(spacing: 16) { description }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                VStack(spacing: 16) { actions }
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 16)
@@ -101,10 +139,10 @@ struct CompatibleNavigationStack<Root: View>: View {
 
     var body: some View {
         if #available(iOS 16.0, *) {
-            AvailableNavigationStack(root: root)
+            AvailableNavigationStack(root: root.medioTopFade())
         } else {
             NavigationView {
-                root
+                root.medioTopFade()
             }
             .navigationViewStyle(.stack)
         }

@@ -70,6 +70,11 @@ final class AppRouter: ObservableObject {
         }
     }
 
+    func dismissNowPlaying() {
+        if currentSheetRoute == .nowPlaying || currentSheetRoute == .nowPlayingLyrics { dismissSheet() }
+        else if sheet == nil, pushPath.last == .nowPlaying || pushPath.last == .nowPlayingLyrics { pop() }
+    }
+
     func resetSheetStack() {
         sheet = nil
         sheetPath.removeAll()

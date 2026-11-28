@@ -2,7 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Simulator test signing only. Never use this identity for device distribution. -->
 <plist version="1.0"><dict>
-<key>application-identifier</key><string>MEDIOTESTS.com.medio.vojtblasko</string>
-<key>keychain-access-groups</key><array><string>MEDIOTESTS.com.medio.vojtblasko</string></array>
+<key>application-identifier</key><string>MEDIOTESTS.$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+<key>keychain-access-groups</key><array><string>MEDIOTESTS.$(PRODUCT_BUNDLE_IDENTIFIER)</string></array>
 <key>get-task-allow</key><true/>
+<key>com.apple.security.application-groups</key><array><string>$(MEDIO_APP_GROUP_ID)</string></array>
 </dict></plist>

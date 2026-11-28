@@ -6,10 +6,14 @@ import CryptoKit
 import ImageIO
 
 enum OnlineFeature: String, CaseIterable, Identifiable, Sendable {
-    case artistLookup, imageMetadata, imageDownloads
+    case artistLookup, imageMetadata, imageDownloads, recordingCategories, albumInformation, lyricsLookup, mediaAnalysis
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .mediaAnalysis: String(localized: "Media Analysis (MusicBrainz & Wikidata)")
+        case .lyricsLookup: String(localized: "Lyrics Search & Matching (LRCLIB)")
+        case .albumInformation: String(localized: "Album Information (MusicBrainz)")
+        case .recordingCategories: String(localized: "Recording ISRC, Genres & Tags (MusicBrainz)")
         case .artistLookup: String(localized: "Artist Lookup (MusicBrainz)")
         case .imageMetadata: String(localized: "Image & License Lookup (Wikimedia)")
         case .imageDownloads: String(localized: "Artist Image Downloads")
@@ -17,10 +21,40 @@ enum OnlineFeature: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum MediaServiceUserAgent {
+    static let value: String = {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
+        let agent = "Medio/\(version)"
+        guard let contact = bundle.object(forInfoDictionaryKey: "MedioSupportHostAndPath") as? String,
+              !contact.isEmpty, let url = URL(string: "https://\(contact)"),
+              url.host != nil, url.user == nil, url.password == nil else { return agent }
+        return "\(agent) (\(url.absoluteString))"
+    }()
+}
+
 @MainActor
 final class OnlineAccessStore: ObservableObject {
     static let shared = OnlineAccessStore()
     @Published var masterEnabled = false
+    @Published var automaticLyricsEnabled: Bool {
+        didSet { defaults.set(automaticLyricsEnabled, forKey: "medio.online.automaticLyrics") }
+    }
+    @Published var backgroundAnalysisEnabled: Bool {
+        didSet {
+            defaults.set(backgroundAnalysisEnabled, forKey: "medio.analysis.background")
+            if !backgroundAnalysisEnabled { categoriesEnabled = false }
+        }
+    }
+    @Published var categoriesEnabled: Bool {
+        didSet { defaults.set(categoriesEnabled, forKey: "medio.online.categories") }
+    }
+    @Published var albumInformationEnabled: Bool {
+        didSet { defaults.set(albumInformationEnabled, forKey: "medio.online.albumInformation") }
+    }
+    @Published var artistImagesEnabled: Bool {
+        didSet { defaults.set(artistImagesEnabled, forKey: "medio.online.artistImages") }
+    }
     @Published private(set) var transferredBytes: [String: Int64]
     @Published private(set) var trackingSince: Date
     private let defaults: UserDefaults
@@ -29,7 +63,13 @@ final class OnlineAccessStore: ObservableObject {
     private static let sinceKey = "medio.online.trackingSince"
 
     init(defaults: UserDefaults = .standard) {
+        automaticLyricsEnabled = defaults.bool(forKey: "medio.online.automaticLyrics")
         self.defaults = defaults
+        albumInformationEnabled = defaults.bool(forKey: "medio.online.albumInformation")
+        let usesBackgroundAnalysis = defaults.object(forKey: "medio.analysis.background") as? Bool ?? true
+        backgroundAnalysisEnabled = usesBackgroundAnalysis
+        categoriesEnabled = defaults.bool(forKey: "medio.online.categories") && usesBackgroundAnalysis
+        artistImagesEnabled = defaults.bool(forKey: "medio.online.artistImages")
         // Migrate obsolete per-function switches to the single master permission.
         defaults.removeObject(forKey: Self.disabledKey)
         let stored = defaults.dictionary(forKey: Self.usageKey) ?? [:]
@@ -38,7 +78,15 @@ final class OnlineAccessStore: ObservableObject {
         defaults.set(trackingSince, forKey: Self.sinceKey)
     }
 
-    func allows(_ feature: OnlineFeature) -> Bool { masterEnabled }
+    func allows(_ feature: OnlineFeature) -> Bool {
+        guard masterEnabled else { return false }
+        switch feature {
+        case .lyricsLookup, .mediaAnalysis: return true
+        case .recordingCategories: return backgroundAnalysisEnabled && categoriesEnabled
+        case .albumInformation: return albumInformationEnabled
+        default: return artistImagesEnabled
+        }
+    }
 
     /// All app-owned internet requests use this gate and the shared feature registry.
     /// Adding an OnlineFeature also adds its process and traffic counter to Settings.
@@ -62,8 +110,20 @@ final class OnlineAccessStore: ObservableObject {
     }
 }
 
+enum PrivateOnlineSession {
+    static let shared = URLSession(configuration: configuration())
+
+    static func configuration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        return configuration
+    }
+}
+
 /// Counts actual HTTP traffic (including retries/redirects), excluding local cache hits.
-private final class OnlineUsageTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class OnlineUsageTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     let feature: OnlineFeature
     init(feature: OnlineFeature) { self.feature = feature }
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
@@ -189,15 +249,14 @@ enum ArtistIdentityPolicy {
 
 enum ArtistProfileDebugLog {
     private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "com.medio.vojtblasko",
+        subsystem: Bundle.main.bundleIdentifier ?? "com.medio.app",
         category: "ArtistImage"
     )
 
     static func write(_ message: @autoclosure () -> String) {
         #if DEBUG
         let text = "[ArtistImage] \(message())"
-        print(text)
-        logger.notice("\(text, privacy: .public)")
+        logger.notice("\(text, privacy: .private)")
         #endif
     }
 
@@ -271,7 +330,8 @@ actor ArtistProfileImageLoader {
     private let onlineRepository: OnlineArtistImageRepository
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
     private var failedAt: [String: Date] = [:]
-    private let retryDelay: TimeInterval = 30
+    private let retryDelay: TimeInterval = 600
+    func retryFailures() { failedAt.removeAll() }
 
     init(
         profileRepository: ArtistProfileRepository = UserDefaultsArtistProfileRepository.shared,
@@ -383,7 +443,7 @@ final class UserDefaultsArtistProfileRepository: ArtistProfileRepository, @unche
                 try data.write(to: url, options: [.atomic])
                 memoryCache.setObject(image, forKey: storageKey as NSString, cost: data.count)
             } catch {
-                AppLog.persistence.error("Artist image could not be saved: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Artist image could not be saved: \(error.localizedDescription, privacy: .private)")
             }
         } else {
             memoryCache.removeObject(forKey: storageKey as NSString)
@@ -392,7 +452,7 @@ final class UserDefaultsArtistProfileRepository: ArtistProfileRepository, @unche
                     try FileManager.default.removeItem(at: url)
                 }
             } catch {
-                AppLog.persistence.error("Artist image could not be removed: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Artist image could not be removed: \(error.localizedDescription, privacy: .private)")
             }
         }
         NotificationCenter.default.post(
@@ -418,7 +478,7 @@ final class UserDefaultsArtistProfileRepository: ArtistProfileRepository, @unche
                 try FileManager.default.removeItem(at: cacheDirectory)
             }
         } catch {
-            AppLog.persistence.error("Artist image cache could not be cleared: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Artist image cache could not be cleared: \(error.localizedDescription, privacy: .private)")
         }
         defaults.removeObject(forKey: legacyKey)
         NotificationCenter.default.post(name: .medioArtistProfileImagesDidChange, object: self)
@@ -442,7 +502,7 @@ final class UserDefaultsArtistProfileRepository: ArtistProfileRepository, @unche
             }
             defaults.removeObject(forKey: legacyKey)
         } catch {
-            AppLog.persistence.error("Artist image migration failed: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Artist image migration failed: \(error.localizedDescription, privacy: .private)")
         }
     }
 
@@ -467,22 +527,13 @@ struct ArtistImageLicensePolicy {
 
         guard !containsRestrictedLicenseMarker(joinedText) else { return false }
 
-        return joinedText.contains("cc0")
-            || joinedText.contains("public domain")
-            || joinedText.contains("/publicdomain/zero/1.0")
-            || joinedText.contains("/publicdomain/mark/1.0")
-            || joinedText.contains("creative commons attribution-share alike")
-            || joinedText.contains("creative commons attribution share alike")
-            || joinedText.contains("creative commons attribution")
-            || joinedText.contains("cc by-sa")
-            || joinedText.contains("cc-by-sa")
-            || joinedText.contains("cc by ")
-            || joinedText.contains("cc-by ")
-            || joinedText.contains("creativecommons.org/licenses/by/")
-            || joinedText.contains("creativecommons.org/licenses/by-sa/")
-            || joinedText.contains("gnu free documentation license")
-            || joinedText.contains("gfdl")
-            || joinedText.contains("free art license")
+        let license = URLComponents(string: normalized(licenseURL))
+        let isCreativeCommons = license?.scheme == "https" && license?.host == "creativecommons.org"
+        let publicDomainPaths = ["/publicdomain/zero/1.0/", "/publicdomain/mark/1.0/"]
+        return (isCreativeCommons && publicDomainPaths.contains(license?.path ?? ""))
+            || [normalized(licenseText), normalized(shortName)].contains {
+                ["cc0", "cc0 1.0", "cc-zero", "public domain"].contains($0)
+            }
     }
 
     private static func normalized(_ value: String) -> String {
@@ -514,23 +565,17 @@ struct ArtistImageLicensePolicy {
 
 actor MusicBrainzRateLimiter {
     static let shared = MusicBrainzRateLimiter()
-    private var lastRequestDate: Date?
+    private var nextRequestDate = Date.distantPast
 
     func waitForTurn() async {
-        if Task.isCancelled { return }
-        if let lastRequestDate {
-            let elapsed = Date().timeIntervalSince(lastRequestDate)
-            let delay = 1.1 - elapsed
-            if delay > 0 {
-                do {
-                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                } catch {
-                    return
-                }
-            }
-        }
-        lastRequestDate = Date()
+        guard !Task.isCancelled else { return }
+        let now = Date()
+        let reserved = max(now, nextRequestDate)
+        nextRequestDate = reserved.addingTimeInterval(1.1)
+        let delay = reserved.timeIntervalSince(now)
+        if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
     }
+
 }
 
 final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageRepository, @unchecked Sendable {
@@ -538,7 +583,6 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
 
     private let session: URLSession
     private let musicBrainzRateLimiter: MusicBrainzRateLimiter
-    private let userAgent: String
     private let requestAllowed: @Sendable (OnlineFeature) async -> Bool
 
     init(session: URLSession? = nil, musicBrainzRateLimiter: MusicBrainzRateLimiter = .shared,
@@ -548,13 +592,10 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
         self.requestAllowed = requestAllowed
         self.session = session ?? Self.defaultSession
         self.musicBrainzRateLimiter = musicBrainzRateLimiter
-        let bundleID = Bundle.main.bundleIdentifier ?? "com.medio.vojtblasko"
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1"
-        self.userAgent = "Medio/\(version) (\(bundleID); local iOS music library artist image lookup)"
     }
 
     private static let defaultSession: URLSession = {
-        let configuration = URLSessionConfiguration.default
+        let configuration = PrivateOnlineSession.configuration()
         configuration.waitsForConnectivity = true
         configuration.allowsConstrainedNetworkAccess = true
         configuration.allowsExpensiveNetworkAccess = true
@@ -571,7 +612,7 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
         }
 
         ArtistProfileDebugLog.write("online lookup started artist='\(trimmed)'")
-        DiagnosticsCenter.recordInternet("Started online artist image search for '\(trimmed)'.")
+        DiagnosticsCenter.recordInternet("Started online artist image search.")
 
         var candidates = await wikidataEntityCandidates(for: trimmed)
         candidates.append(contentsOf: await musicBrainzCandidates(for: trimmed))
@@ -582,13 +623,13 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
             ArtistProfileDebugLog.write("artist='\(trimmed)' trying \(candidate.debugDescription)")
             if let image = await fetchImage(from: candidate) {
                 ArtistProfileDebugLog.write("artist='\(trimmed)' success via \(candidate.debugDescription)")
-                DiagnosticsCenter.recordInternet("Artist image search succeeded for '\(trimmed)' using \(candidate.debugDescription).")
+                DiagnosticsCenter.recordInternet("Online artist image search completed.")
                 return image
             }
             ArtistProfileDebugLog.write("artist='\(trimmed)' no image via \(candidate.debugDescription)")
         }
         ArtistProfileDebugLog.write("artist='\(trimmed)' failed all candidates")
-        DiagnosticsCenter.recordInternet("Artist image search finished without an image for '\(trimmed)'.")
+        DiagnosticsCenter.recordInternet("Online artist image search finished without an image.")
         return nil
     }
 
@@ -615,32 +656,14 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
     }
 
     private func fetchImageForCommonsFile(_ title: String) async -> UIImage? {
-        guard let url = imageInfoURL(forTitle: title) else {
-            ArtistProfileDebugLog.write("commons file='\(title)' no action-api url, falling back to core API")
-            return await fetchImageThroughWikimediaCoreAPI(fileTitle: title)
-        }
-
+        guard let url = imageInfoURL(forTitle: title) else { return nil }
         do {
             let response = try await decoded(WikimediaSearchResponse.self, from: url, service: .wikimedia)
-            guard let imageInfo = response.firstImageInfo else {
-                ArtistProfileDebugLog.write("commons file='\(title)' missing imageinfo, falling back to core API")
-                return await fetchImageThroughWikimediaCoreAPI(fileTitle: title)
-            }
-            guard imageInfo.isSupportedRasterImage, licensePasses(imageInfo.extmetadata) else {
-                ArtistProfileDebugLog.write("commons file='\(title)' rejected mime='\(imageInfo.mime ?? "unknown")' license='\(imageInfo.licenseDebugText)'")
-                return nil
-            }
-            if let image = await fetchRasterImage(from: imageInfo) {
-                return image
-            }
-            ArtistProfileDebugLog.write("commons file='\(title)' action-api raster download failed, falling back to core API")
+            return await firstLicensedImage(in: response)
         } catch {
-            // Commons action API can fail independently from the core file API.
-            // Keep structured artist-image candidates alive instead of giving up.
-            ArtistProfileDebugLog.write("commons file='\(title)' action-api failed error=\(ArtistProfileDebugLog.errorSummary(error)), falling back to core API")
+            ArtistProfileDebugLog.write("Commons file lookup failed")
+            return nil
         }
-
-        return await fetchImageThroughWikimediaCoreAPI(fileTitle: title)
     }
 
     private func wikidataEntityCandidates(for artistName: String) async -> [WikimediaImageCandidate] {
@@ -686,6 +709,9 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
             for artist in artists where !Task.isCancelled {
                 guard let lookupURL = musicBrainzArtistLookupURL(id: artist.id) else { continue }
                 let detail = try await decoded(MusicBrainzArtistLookupResponse.self, from: lookupURL, service: .musicBrainz)
+                if artists.count == 1, let country = detail.country {
+                    await ArtistCountryStore.shared.set(country, artist: artistName, source: .online)
+                }
                 candidates.append(contentsOf: candidatesFromMusicBrainzRelations(detail.relations ?? []))
             }
             let unique = uniqueCandidates(candidates)
@@ -778,7 +804,8 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
             ArtistProfileDebugLog.write("raster image skipped reason=invalid-url raw='\(rawImageURL)'")
             return nil
         }
-        guard imageURL.isSupportedRasterImageURL else {
+        guard imageURL.scheme == "https", imageURL.host == "upload.wikimedia.org",
+              imageURL.isSupportedRasterImageURL else {
             ArtistProfileDebugLog.write("raster image skipped reason=unsupported-url url=\(ArtistProfileDebugLog.urlSummary(imageURL))")
             return nil
         }
@@ -793,38 +820,6 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
             return image
         } catch {
             ArtistProfileDebugLog.write("raster image request failed url=\(ArtistProfileDebugLog.urlSummary(imageURL)) error=\(ArtistProfileDebugLog.errorSummary(error))")
-            return nil
-        }
-    }
-
-    private func fetchImageThroughWikimediaCoreAPI(fileTitle: String) async -> UIImage? {
-        guard let url = wikimediaCoreFileURL(forTitle: fileTitle) else {
-            ArtistProfileDebugLog.write("core api file='\(fileTitle)' skipped invalid url")
-            return nil
-        }
-        do {
-            let response = try await decoded(WikimediaCoreFileResponse.self, from: url, service: .wikimedia)
-            guard let rawImageURL = response.bestRasterURL else {
-                ArtistProfileDebugLog.write("core api file='\(fileTitle)' skipped reason=no-bitmap-rendition")
-                return nil
-            }
-            guard let imageURL = URL(string: rawImageURL) else {
-                ArtistProfileDebugLog.write("core api file='\(fileTitle)' skipped invalid image url raw='\(rawImageURL)'")
-                return nil
-            }
-            guard imageURL.isSupportedRasterImageURL else {
-                ArtistProfileDebugLog.write("core api file='\(fileTitle)' skipped unsupported url=\(ArtistProfileDebugLog.urlSummary(imageURL))")
-                return nil
-            }
-            let imageData = try await requestData(from: imageURL, service: .wikimedia)
-            guard let image = Self.downsampledImage(from: imageData) else {
-                ArtistProfileDebugLog.write("core api file='\(fileTitle)' decode failed bytes=\(imageData.count)")
-                return nil
-            }
-            ArtistProfileDebugLog.write("core api file='\(fileTitle)' decoded bytes=\(imageData.count)")
-            return image
-        } catch {
-            ArtistProfileDebugLog.write("core api file='\(fileTitle)' failed error=\(ArtistProfileDebugLog.errorSummary(error))")
             return nil
         }
     }
@@ -874,17 +869,6 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
             URLQueryItem(name: "iiurlwidth", value: "640")
         ]
         return components?.url
-    }
-
-    private func wikimediaCoreFileURL(forTitle title: String) -> URL? {
-        let normalizedTitle = title.normalizedWikiTitle(prefix: "File")
-        let fileName = String(normalizedTitle.dropFirst("File:".count))
-        var allowedCharacters = CharacterSet.urlPathAllowed
-        allowedCharacters.remove(charactersIn: "/")
-        guard let encodedFileName = fileName.addingPercentEncoding(withAllowedCharacters: allowedCharacters) else {
-            return nil
-        }
-        return URL(string: "https://api.wikimedia.org/core/v1/commons/file/\(encodedFileName)")
     }
 
     private func musicBrainzSearchURL(for artistName: String) -> URL? {
@@ -957,7 +941,7 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
 
     private func requestData(from url: URL, service: ArtistImageNetworkService) async throws -> Data {
         var request = URLRequest(url: url)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(MediaServiceUserAgent.value, forHTTPHeaderField: "User-Agent")
         let wantsJSON = url.path.hasSuffix("/w/api.php") || url.host == "api.wikimedia.org" || service == .musicBrainz
         request.setValue(wantsJSON ? "application/json" : "*/*", forHTTPHeaderField: "Accept")
         let feature: OnlineFeature = service == .musicBrainz ? .artistLookup : (wantsJSON ? .imageMetadata : .imageDownloads)
@@ -971,12 +955,12 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
             try Task.checkCancellation()
             guard await requestAllowed(feature) else { throw URLError(.notConnectedToInternet) }
             ArtistProfileDebugLog.write("request attempt=\(attempt + 1) service=\(service.debugName) url=\(summary)")
-            DiagnosticsCenter.recordInternet("Request attempt \(attempt + 1) | service=\(service.debugName) | url=\(summary)")
+            DiagnosticsCenter.recordInternet("Request attempt \(attempt + 1) | service=\(service.debugName)")
             do {
                 let (data, response) = try await OnlineAccessStore.shared.data(for: request, feature: feature, using: session)
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     ArtistProfileDebugLog.write("request http-failed attempt=\(attempt + 1) service=\(service.debugName) status=\(http.statusCode) url=\(summary)")
-                    DiagnosticsCenter.recordInternet("HTTP failure | service=\(service.debugName) | status=\(http.statusCode) | url=\(summary)")
+                    DiagnosticsCenter.recordInternet("HTTP failure | service=\(service.debugName) | status=\(http.statusCode)")
                     throw URLError(.badServerResponse)
                 }
                 let maximumBytes = wantsJSON ? 2_000_000 : 12_000_000
@@ -985,12 +969,12 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
                 }
                 ArtistProfileDebugLog.write("request success attempt=\(attempt + 1) service=\(service.debugName) bytes=\(data.count) url=\(summary)")
                 let status = ((response as? HTTPURLResponse)?.statusCode).map(String.init) ?? "unknown"
-                DiagnosticsCenter.recordInternet("Downloaded response | service=\(service.debugName) | status=\(status) | bytes=\(data.count) | url=\(summary)")
+                DiagnosticsCenter.recordInternet("Downloaded response | service=\(service.debugName) | status=\(status) | bytes=\(data.count)")
                 return data
             } catch {
                 if Task.isCancelled { throw error }
                 ArtistProfileDebugLog.write("request failed attempt=\(attempt + 1) service=\(service.debugName) url=\(summary) error=\(ArtistProfileDebugLog.errorSummary(error))")
-                DiagnosticsCenter.recordInternet("Request failed | service=\(service.debugName) | url=\(summary) | error=\(ArtistProfileDebugLog.errorSummary(error))")
+                DiagnosticsCenter.recordInternet("Request failed | service=\(service.debugName)")
                 lastError = error
                 if attempt < 2 {
                     try await Task.sleep(nanoseconds: UInt64((0.35 * Double(attempt + 1)) * 1_000_000_000))
@@ -1001,35 +985,13 @@ final class WikimediaPublicDomainArtistImageRepository: OnlineArtistImageReposit
     }
 
     private func licensePasses(_ metadata: [String: WikimediaMetadataValue]?) -> Bool {
-        let values = metadata ?? [:]
-        let text = values
-            .values
-            .compactMap(\.value)
-            .map(Self.plainLicenseText)
-            .joined(separator: " ")
-            .lowercased()
-        let licenseURL = Self.plainLicenseText(values["LicenseUrl"]?.value ?? "").lowercased()
-        let shortName = Self.plainLicenseText(values["LicenseShortName"]?.value ?? "").lowercased()
-
-        guard !text.contains("noncommercial"),
-              !text.contains("no derivative"),
-              !text.contains("fair use") else { return false }
-
+        guard let metadata,
+              metadata["AttributionRequired"]?.value?.lowercased() != "true" else { return false }
         return ArtistImageLicensePolicy.allows(
-            licenseText: text,
-            licenseURL: licenseURL,
-            shortName: shortName
+            licenseText: metadata["UsageTerms"]?.value ?? "",
+            licenseURL: metadata["LicenseUrl"]?.value ?? "",
+            shortName: metadata["LicenseShortName"]?.value ?? metadata["License"]?.value ?? ""
         )
-    }
-
-    private static func plainLicenseText(_ html: String) -> String {
-        html
-            .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#039;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
-            .replacingOccurrences(of: "&nbsp;", with: " ")
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
     }
 
     private static func downsampledImage(from data: Data) -> UIImage? {
@@ -1075,17 +1037,6 @@ private struct WikimediaImageInfo: Decodable {
     let thumburl: String?
     let mime: String?
     let extmetadata: [String: WikimediaMetadataValue]?
-}
-
-private struct WikimediaCoreFileResponse: Decodable {
-    let preferred: WikimediaCoreFileRendition?
-    let thumbnail: WikimediaCoreFileRendition?
-    let original: WikimediaCoreFileRendition?
-}
-
-private struct WikimediaCoreFileRendition: Decodable {
-    let mediatype: String?
-    let url: String?
 }
 
 private struct WikimediaMetadataValue: Decodable {
@@ -1175,6 +1126,7 @@ private struct MusicBrainzSearchArtist: Decodable {
 }
 
 private struct MusicBrainzArtistLookupResponse: Decodable {
+    var country: String?
     let relations: [MusicBrainzURLRelation]?
 }
 
@@ -1226,12 +1178,7 @@ private extension ArtistImageNetworkService {
 }
 
 private extension WikimediaSearchResponse {
-    var firstImageInfo: WikimediaImageInfo? {
-        let pages = query?.pages?.values.sorted { lhs, rhs in
-            (lhs.index ?? Int.max) < (rhs.index ?? Int.max)
-        } ?? []
-        return pages.compactMap { $0.imageinfo?.first }.first
-    }
+
 }
 
 private extension WikimediaImageInfo {
@@ -1258,21 +1205,6 @@ private extension WikimediaImageInfo {
         "image/png",
         "image/webp"
     ]
-}
-
-private extension WikimediaCoreFileResponse {
-    var bestRasterURL: String? {
-        [preferred, thumbnail, original]
-            .compactMap { $0 }
-            .first { $0.isBitmap }?
-            .url
-    }
-}
-
-private extension WikimediaCoreFileRendition {
-    var isBitmap: Bool {
-        mediatype?.uppercased() == "BITMAP"
-    }
 }
 
 private extension URL {

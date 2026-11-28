@@ -7,6 +7,7 @@ import CoreImage
 extension FileInfo {
     var medioAboutActionTitle: String {
         if MedioShadowFolder.isFavorites(id) { return String(localized: "About Favorites") }
+        if isMoviePresentation { return String(localized: "About Movie") }
         switch fileType {
         case .folder: return String(localized: "About Folder")
         case .music: return String(localized: "About Music")
@@ -125,6 +126,7 @@ struct CoverCropGeometry {
 private struct CoverImageCropSheet: View {
     let image: UIImage
     var aspectRatio: CGFloat = 1
+    var dimFilter: Binding<Bool>? = nil
     let onCancel: () -> Void
     let onUse: (UIImage) -> Void
     @State private var offset: CGSize = .zero
@@ -137,7 +139,7 @@ private struct CoverImageCropSheet: View {
         CompatibleNavigationStack {
             VStack(spacing: 18) {
                 GeometryReader { proxy in
-                    let width = max(1, min(proxy.size.width, proxy.size.height * aspectRatio))
+                    let width = max(1, min(proxy.size.width * 0.84, proxy.size.height * 0.84 * aspectRatio))
                     let viewport = CGSize(width: width, height: width / aspectRatio)
                     let rect = CoverCropGeometry.imageRect(source: image.size, viewport: viewport, zoom: scale, offset: offset)
                     Image(uiImage: image)
@@ -146,7 +148,15 @@ private struct CoverImageCropSheet: View {
                         .frame(width: rect.width, height: rect.height)
                         .position(x: rect.midX, y: rect.midY)
                         .frame(width: viewport.width, height: viewport.height)
-                        .clipped()
+                        .overlay {
+                            Rectangle().fill(.black.opacity(0.65))
+                                .frame(width: proxy.size.width * 3, height: proxy.size.height * 3)
+                                .mask {
+                                    Rectangle().overlay { Rectangle().frame(width: viewport.width, height: viewport.height).blendMode(.destinationOut) }.compositingGroup()
+                                }
+                                .allowsHitTesting(false)
+                        }
+                        .overlay(Color.black.opacity(dimFilter?.wrappedValue == true ? HomePriorityLayoutMetrics.backgroundDimOpacity : 0).allowsHitTesting(false))
                         .overlay(Rectangle().stroke(Color.primary.opacity(0.4), lineWidth: 1))
                         .accessibilityIdentifier("cover_crop_viewport")
                         .contentShape(Rectangle())
@@ -162,6 +172,8 @@ private struct CoverImageCropSheet: View {
                         .onChange(of: viewport) { size in cropSize = size; constrainOffset(in: size) }
                 }
                 .frame(minHeight: 240)
+                .clipped()
+                if let dimFilter { Toggle("Dim Background", isOn: dimFilter).accessibilityIdentifier("crop_dim_background") }
                 Text("Drag or pinch to choose the crop.")
                     .font(.caption).foregroundStyle(.secondary)
                 Slider(value: Binding(get: { scale }, set: {
@@ -217,10 +229,9 @@ private struct QueueItemRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
                     .lineLimit(2)
-                Text(localizedMediaPlaceholder(item.artist ?? "Unknown Artist"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if !item.isMoviePresentation, let artist = item.artist, !artist.isEmpty {
+                    Text(localizedMediaPlaceholder(artist)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
         }
     }
@@ -228,11 +239,39 @@ private struct QueueItemRow: View {
 
 struct QueuePanel: View {
     @ObservedObject var vm: QueueViewModel
+    var embedded = false
+    @State private var editMode: EditMode = .inactive
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
 
     var body: some View {
         Group {
+            if embedded {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("Queue").font(.headline)
+                        Spacer()
+                        EditButton()
+                        Button("Clear") { Task { await vm.clear() } }.disabled(vm.queue.isEmpty)
+                    }.padding(.horizontal, 22).padding(.vertical, 24)
+                    Divider().padding(.horizontal, 22)
+                    queueList.listStyle(.plain).compatibleScrollContentBackgroundHidden()
+                }
+                .environment(\.editMode, $editMode)
+            } else {
+                queueList
+                    .navigationTitle("Queue")
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarTrailing) { EditButton() }
+                        ToolbarItem(placement: .destructiveAction) {
+                            Button("Clear") { Task { await vm.clear() } }.disabled(vm.queue.isEmpty)
+                        }
+                    }
+            }
+        }
+    }
+
+    private var queueList: some View {
             List {
                 if vm.queue.isEmpty {
                     CompatibleContentUnavailableView(String(localized: "Queue Empty"), systemImage: "music.note.list")
@@ -265,17 +304,6 @@ struct QueuePanel: View {
                     }
                 }
             }
-            .navigationTitle("Queue")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    EditButton()
-                }
-                ToolbarItem(placement: .destructiveAction) {
-                    Button("Clear") { Task { await vm.clear() } }
-                        .disabled(vm.queue.isEmpty)
-                }
-            }
-        }
     }
 }
 
@@ -310,7 +338,7 @@ struct FavoritesPanel: View {
         }
         .searchable(
             text: $vm.query,
-            placement: .navigationBarDrawer(displayMode: .always),
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: "Search"
         )
         .textInputAutocapitalization(.never)
@@ -327,7 +355,7 @@ struct FavoritesPanel: View {
             if vm.filtered.isEmpty {
                 CompatibleContentUnavailableView(
                     vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Favorites") : String(localized: "No Results"),
-                    systemImage: "star"
+                    systemImage: FavoriteSymbolStyle.current.symbol()
                 )
             } else {
                 ForEach(vm.filtered) { item in
@@ -346,14 +374,14 @@ struct FavoritesPanel: View {
                                 )
                             }
                         } label: {
-                            Image(systemName: "star.slash")
+                            Image(systemName: "minus.circle")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.secondary)
-                                .frame(width: 36, height: 36)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Remove Favorite")
+                        .accessibilityLabel("Remove from Favorites")
                     }
                 }
             }
@@ -365,7 +393,7 @@ struct FavoritesPanel: View {
             if vm.filtered.isEmpty {
                 CompatibleContentUnavailableView(
                     vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Favorites") : String(localized: "No Results"),
-                    systemImage: "star"
+                    systemImage: FavoriteSymbolStyle.current.symbol()
                 )
                 .frame(maxWidth: .infinity)
                 .padding(.top, 40)
@@ -389,7 +417,7 @@ struct FavoritesPanel: View {
             filesystemContainerPath: nil,
             defaultDropTitle: String(localized: "Arrange Favorites"),
             emptyTitle: vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Favorites") : String(localized: "No Results"),
-            emptySystemImage: "star",
+            emptySystemImage: FavoriteSymbolStyle.current.symbol(),
             isSelecting: false,
             selectedItemIDs: [],
             isMovable: { _ in true },
@@ -421,6 +449,7 @@ struct FavoritesPanel: View {
             Button(item.medioAboutActionTitle, systemImage: "info.circle") {
                 router.present(.fileAbout(path: item.id))
             }
+            if item.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: item.id)) } }
         }
         if allowsDrag {
             button.medioNativeDrag(item)
@@ -446,7 +475,12 @@ struct FavoritesPanel: View {
     private var favoritesOptionsMenu: some View {
         NativeBrowserOptionsMenu(accessibilityLabel: String(localized: "Favorites Options")) {
             UIMenu(children: [
-                BrowserOptionsMenu.section([BrowserOptionsMenu.action("Settings", "gearshape") { router.present(.settings) }]),
+                BrowserOptionsMenu.section([
+                    BrowserOptionsMenu.action("AutoMix", "waveform.path", enabled: vm.filtered.filter { $0.fileType == .music }.count > 1) {
+                        router.present(.autoMix(collectionID: "favorites", title: String(localized: "Favorites"), paths: vm.filtered.map(\.id)))
+                    },
+                    BrowserOptionsMenu.action("Settings", "gearshape") { router.present(.settings) }
+                ]),
                 BrowserOptionsMenu.views(selected: browserViewStyle) { browserViewStyle = $0 },
                 BrowserOptionsMenu.sorts(FavoritesSortBy.menuCases, selected: container.settingsStore.favoritesSortBy,
                     ascending: container.settingsStore.favoritesSortAscending, title: { $0.title }) {
@@ -459,11 +493,15 @@ struct FavoritesPanel: View {
 
 
     private func favoriteItemMenu(for item: FileInfo) -> UIMenu {
-        UIMenu(children: [
+        var actions: [UIMenuElement] = [
             UIAction(title: item.medioAboutActionTitle, image: UIImage(systemName: "info.circle")) { _ in
                 router.present(.fileAbout(path: item.id))
             }
-        ])
+        ]
+        if item.fileType == .music {
+            actions.append(UIAction(title: String(localized: "Create Radio Station"), image: UIImage(systemName: "dot.radiowaves.left.and.right")) { _ in router.present(.radio(path: item.id)) })
+        }
+        return UIMenu(children: actions)
     }
 
 }
@@ -493,10 +531,13 @@ struct FileAboutPanel: View {
     var titleOverride: String? = nil
     @EnvironmentObject private var router: AppRouter
     @State private var showEditMetadata = false
+    @State private var selectedMetadataField: EditableMetadataField?
+    @State private var showMusicCategories = false
     @State private var showCoverSourceDialog = false
     @State private var showFolderColorSheet = false
     @State private var pendingCoverCrop: PendingCoverCrop?
     @State private var metadataOverride: VisualMetadataOverride?
+    @State private var originalMetadata: FileInfo?
     @State private var properties: FileProperties?
     @State private var errorMessage: String?
     @State private var showError = false
@@ -509,7 +550,7 @@ struct FileAboutPanel: View {
                 if showsFileSection {
                     Section("File") {
                         editableTitleButton
-                        Text(path.sandboxRelativeDisplayPath)
+                        Text(displayedFileLocation)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(nil)
@@ -528,24 +569,48 @@ struct FileAboutPanel: View {
                         }
                     }
                     if showsEditableMetadataSection {
-                        Section("Editable Metadata") {
+                        Section("Display Details") {
                             editableMetadataRow(String(localized: "Artist"), value: metadataOverride?.artist ?? item?.author ?? String(localized: "Unknown Artist"))
                             editableMetadataRow(String(localized: "Album"), value: metadataOverride?.album ?? item?.album ?? String(localized: "Unknown Album"))
-                            editableMetadataRow(String(localized: "Genre"), value: metadataOverride?.genre ?? item?.genre ?? String(localized: "Not Set"))
+                            SongCategoryInfoRow(path: path, field: .genre, fallback: originalMetadata?.genre ?? item?.genre)
+                            SongCategoryInfoRow(path: path, field: .country)
                             editableMetadataRow(String(localized: "Year"), value: metadataOverride?.year ?? item?.year ?? String(localized: "Not Set"))
                         }
+                    }
+                }
+                if item?.fileType == .music || item?.fileType == .video {
+                    FilePlaybackDetails(path: path, item: originalMetadata ?? item, container: container, nowPlaying: nowPlayingVM)
+                }
+                if item?.fileType == .music, query.isEmpty || "animated artwork".localizedCaseInsensitiveContains(query) {
+                    SongAnimatedArtworkSection(path: path)
+                }
+                if showsClassificationSection {
+                    Section("Categorization") {
+                        Button {
+                            showMusicCategories = true
+                        } label: {
+                            Label("Categories & Tags", systemImage: "tag")
+                        }.accessibilityIdentifier("classification_open")
+                        Text("ISRC, genres, audio features and similar radio. Each value shows its source.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if showsPropertiesSection {
                     Section("Properties") {
                         if let properties {
-                            CompatibleLabeledContent(String(localized: "Kind"), value: properties.kind)
+                            LockedInfoRow(String(localized: "Kind"), value: properties.kind)
                             locationButton(properties.location)
-                            if let size = properties.size { CompatibleLabeledContent(String(localized: "Size"), value: size) }
-                            if let itemCount = properties.itemCount { CompatibleLabeledContent(String(localized: "Items"), value: itemCount) }
-                            if let created = properties.created { CompatibleLabeledContent(String(localized: "Created"), value: created) }
-                            if let modified = properties.modified { CompatibleLabeledContent(String(localized: "Modified"), value: modified) }
-                            if let lastOpened = properties.lastOpened { CompatibleLabeledContent(String(localized: "Last Opened"), value: lastOpened) }
+                            if let local = RemoteDownloads.localURL(path) {
+                                LockedInfoRow(String(localized: "Location on Device"), value: local.deletingLastPathComponent().path.sandboxRelativeDisplayPath)
+                            }
+                            if RemoteMediaIdentity(path) == nil, let saved = RemoteDownloadMetadata.shared.record(path) {
+                                LockedInfoRow(String(localized: "Location on Server"), value: serverLocation(saved.song.serverPath, serverID: saved.serverID))
+                            }
+                            if let size = properties.size { LockedInfoRow(String(localized: "Size"), value: size) }
+                            if let itemCount = properties.itemCount { LockedInfoRow(String(localized: "Items"), value: itemCount) }
+                            if let created = properties.created { LockedInfoRow(String(localized: "Created"), value: created) }
+                            if let modified = properties.modified { LockedInfoRow(String(localized: "Modified"), value: modified) }
+                            if let lastOpened = properties.lastOpened { LockedInfoRow(String(localized: "Last Opened"), value: lastOpened) }
                         } else {
                             ProgressView("Loading properties")
                         }
@@ -553,9 +618,13 @@ struct FileAboutPanel: View {
                 }
                 if let item, showsMetadataSection {
                     Section("Metadata") {
-                        if let author = item.author { CompatibleLabeledContent(String(localized: "Artist"), value: author) }
-                        if let album = item.album { CompatibleLabeledContent(String(localized: "Album"), value: album) }
-                        if let duration = item.durationMs { CompatibleLabeledContent(String(localized: "Duration"), value: formattedDuration(duration)) }
+                        if let author = originalMetadata?.author, originalMetadata?.embeddedMetadataFields?.contains("artist") == true {
+                            LockedInfoRow(String(localized: "Artist"), value: author)
+                        }
+                        if let album = originalMetadata?.album {
+                            LockedInfoRow(String(localized: "Album"), value: album)
+                        }
+                        if let duration = item.durationMs { LockedInfoRow(String(localized: "Duration"), value: formattedDuration(duration)) }
                     }
                 }
                 if !hasSearchResults {
@@ -568,7 +637,7 @@ struct FileAboutPanel: View {
             .background(Color.black.ignoresSafeArea())
             .searchable(
                 text: $query,
-                placement: .navigationBarDrawer(displayMode: .always),
+                placement: .navigationBarDrawer(displayMode: .automatic),
                 prompt: "Search"
             )
             .textInputAutocapitalization(.never)
@@ -576,6 +645,9 @@ struct FileAboutPanel: View {
             .navigationTitle(aboutTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { aboutToolbar }
+            .fullScreenCover(isPresented: $showMusicCategories) {
+                MusicClassificationSection(path: path, container: container)
+            }
             .fullScreenCover(isPresented: $showEditMetadata, onDismiss: {
                 loadOverride()
                 nowPlayingVM.syncFromStore()
@@ -585,7 +657,7 @@ struct FileAboutPanel: View {
                     filePaths: [path],
                     currentOverride: metadataOverride,
                     defaultValues: defaultMetadataValues,
-                    fields: editableFields
+                    fields: selectedMetadataField.map { [$0] } ?? editableFields
                 )
             }
             .fullScreenCover(item: $pendingCoverCrop) { pending in
@@ -620,7 +692,33 @@ struct FileAboutPanel: View {
             }
             .task(id: path) {
                 loadOverride()
+                if let remote = RemoteMediaIdentity(path) {
+                    // Show saved details immediately, even when the server is unavailable.
+                    let saved = RemoteDownloadMetadata.shared.record(path)?.song
+                    if let saved { originalMetadata = saved.collectionFileInfo(serverID: remote.serverID) }
+                    properties = remoteProperties(saved, serverID: remote.serverID)
+                    if let local = RemoteDownloads.localURL(path) {
+                        let localProperties = await FileProperties.load(for: local.path)
+                        properties?.size = localProperties.size
+                        properties?.created = localProperties.created
+                        properties?.modified = localProperties.modified
+                    }
+                    if let connection = try? ExternalSourceStore.shared.connection(remote.serverID),
+                       let metadata = try? await OpenSubsonicClient.shared.song(connection: connection, id: remote.songID) {
+                        originalMetadata = metadata.collectionFileInfo(serverID: remote.serverID)
+                        properties = remoteProperties(metadata, serverID: remote.serverID)
+                    }
+                    return
+                }
                 properties = await FileProperties.load(for: path)
+                if item?.isDirectory != true {
+                    originalMetadata = await FileMetadataReader.fileInfo(for: URL(fileURLWithPath: path))
+                    if let identity = RemoteDownloads.identity(forLocalPath: path), let remote = RemoteMediaIdentity(identity),
+                       let connection = try? ExternalSourceStore.shared.connection(remote.serverID),
+                       let metadata = try? await OpenSubsonicClient.shared.song(connection: connection, id: remote.songID) {
+                        originalMetadata = metadata.collectionFileInfo(serverID: remote.serverID, localPath: path)
+                    }
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: .medioVisualMetadataOverridesDidChange)) { notification in
                 guard let changedPath = notification.userInfo?["path"] as? String else {
@@ -632,7 +730,6 @@ struct FileAboutPanel: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
     }
 
     @ToolbarContentBuilder
@@ -655,6 +752,7 @@ struct FileAboutPanel: View {
     private var aboutOptionsMenu: some View {
         ToolbarGlassMenu(accessibilityLabel: String(localized: "File Options")) {
             Button("Edit Details", systemImage: "pencil") {
+                selectedMetadataField = nil
                 showEditMetadata = true
             }
             Divider()
@@ -686,6 +784,7 @@ struct FileAboutPanel: View {
     @ViewBuilder
     private var editableTitleButton: some View {
         Button {
+            selectedMetadataField = .title
             showEditMetadata = true
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -706,25 +805,43 @@ struct FileAboutPanel: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
     private func editableMetadataRow(_ label: String, value: String) -> some View {
-        Button {
+        let field = EditableMetadataField.allCases.first { $0.label == label } ?? .title
+        let originals: [EditableMetadataField: String?] = [.artist: originalMetadata?.author ?? item?.author, .album: originalMetadata?.album ?? item?.album, .genre: originalMetadata?.genre ?? item?.genre, .year: originalMetadata?.year ?? item?.year]
+        return SourcedInfoRow(title: label, original: originals[field] ?? nil, userValue: field.value(in: metadataOverride),
+            source: (originalMetadata ?? item)?.embeddedMetadataFields?.contains(field.rawValue) == true ? .embedded : .app) {
+            selectedMetadataField = field
             showEditMetadata = true
-        } label: {
-            CompatibleLabeledContent(label, value: value)
         }
-        .buttonStyle(.plain)
+    }
+
+    private func serverLocation(_ relative: String?, serverID: UUID) -> String {
+        let server = ExternalSourceStore.shared.servers.first { $0.id == serverID }?.title ?? "Server"
+        let parent = (relative ?? "").split(separator: "/").dropLast().joined(separator: "/")
+        return "root/" + server + "/" + parent
+    }
+    private var displayedFileLocation: String {
+        if let remote = RemoteMediaIdentity(path) {
+            return properties?.location ?? serverLocation(RemoteDownloadMetadata.shared.record(path)?.song.serverPath, serverID: remote.serverID)
+        }
+        return path.sandboxRelativeDisplayPath
+    }
+    private func remoteProperties(_ metadata: RemoteCatalogItem?, serverID: UUID) -> FileProperties {
+        FileProperties(kind: metadata?.contentType ?? metadata?.fileExtension ?? (item?.fileType == .video ? "Video" : "Audio"),
+            location: serverLocation(metadata?.serverPath, serverID: serverID),
+            size: metadata?.fileSizeBytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }, itemCount: nil,
+            created: metadata?.catalogCreationDate.map { $0.formatted() }, modified: metadata?.fileModificationDate.map { $0.formatted() }, lastOpened: nil)
     }
 
     private func locationButton(_ absoluteLocation: String) -> some View {
         Button {
-            showsAbsoluteLocation.toggle()
+            if RemoteMediaIdentity(path) == nil { showsAbsoluteLocation.toggle() }
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text("Location")
+                Text(RemoteMediaIdentity(path) != nil ? "Location on Server" : "Location on Device")
                     .foregroundStyle(.primary)
                 Spacer(minLength: 12)
-                Text(showsAbsoluteLocation ? absoluteLocation : absoluteLocation.sandboxRelativeDisplayPath)
+                Text(RemoteMediaIdentity(path) != nil ? absoluteLocation : (showsAbsoluteLocation ? absoluteLocation : absoluteLocation.sandboxRelativeDisplayPath))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(nil)
@@ -745,7 +862,7 @@ struct FileAboutPanel: View {
             HStack(spacing: 12) {
                 AboutCoverThumbnail(path: path, item: item, librarySongs: container.libraryStore.librarySongs)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item?.isDirectory == true ? String(localized: "Folder Icon") : String(localized: "Cover Icon"))
+                    Text(item?.isDirectory == true ? String(localized: "Folder Cover") : String(localized: "Cover Icon"))
                         .foregroundStyle(.primary)
                     Text(subtitle)
                         .font(.caption)
@@ -785,7 +902,7 @@ struct FileAboutPanel: View {
     }
 
     private var displayTitle: String {
-        metadataOverride?.title ?? item?.displayName ?? URL(fileURLWithPath: path).lastPathComponent
+        metadataOverride?.title ?? originalMetadata?.displayName ?? item?.displayName ?? URL(fileURLWithPath: path).lastPathComponent
     }
 
     private var aboutTitle: String {
@@ -834,8 +951,13 @@ struct FileAboutPanel: View {
         ])
     }
 
+    private var showsClassificationSection: Bool {
+        item?.isDirectory != true && (item?.fileType == .music || StemsFile.isCandidate(URL(fileURLWithPath: path)) || FileMetadataReader.audioExtensions.contains(URL(fileURLWithPath: path).pathExtension.lowercased()))
+            && matchesSearch(["categorization genres tags isrc bpm tempo key mood energy danceability vocals instrumentalness acousticness radio"])
+    }
+
     private var hasSearchResults: Bool {
-        showsFileSection || showsIconSection || showsEditableMetadataSection || showsPropertiesSection || showsMetadataSection
+        showsFileSection || showsIconSection || showsEditableMetadataSection || showsPropertiesSection || showsMetadataSection || showsClassificationSection
     }
 
     private func matchesSearch(_ values: [String?]) -> Bool {
@@ -858,7 +980,7 @@ struct FileAboutPanel: View {
 
     private var defaultMetadataValues: [EditableMetadataField: String] {
         [
-            .title: item?.displayName ?? URL(fileURLWithPath: path).lastPathComponent,
+            .title: originalMetadata?.displayName ?? item?.displayName ?? URL(fileURLWithPath: path).lastPathComponent,
             .artist: item?.author ?? "",
             .album: item?.album ?? "",
             .genre: item?.genre ?? "",
@@ -955,9 +1077,9 @@ private struct AboutCoverThumbnail: View {
             } else if item?.fileType == .music || item?.fileType == .video {
                 SongArtworkView(path: path)
             } else {
-                Image(systemName: item?.fileType == .lyrics ? "doc.text" : "doc")
+                Image(systemName: item?.fileType == .lyrics ? "doc.text.fill" : "doc")
                     .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(item?.fileType == .lyrics ? Color.orange : Color.secondary)
                     .frame(width: 44, height: 44)
                     .background(Color(.systemGray5), in: RoundedRectangle(cornerRadius: 6))
             }
@@ -1086,10 +1208,10 @@ private struct FolderColorPickerSheet: View {
 private struct FileProperties {
     let kind: String
     let location: String
-    let size: String?
+    var size: String?
     let itemCount: String?
-    let created: String?
-    let modified: String?
+    var created: String?
+    var modified: String?
     let lastOpened: String?
 
     static func load(for path: String) async -> FileProperties {
@@ -1142,6 +1264,7 @@ struct FolderPanel: View {
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
     @State private var isSelecting = false
+    @State private var isReordering = false
     @State private var selectedItemIDs: Set<String> = []
     @State private var isMovingItems = false
     @State private var showMoveStatus = false
@@ -1181,6 +1304,7 @@ struct FolderPanel: View {
                 folderDesktopContent
             }
         }
+        .safeAreaInset(edge: .top) { if browserViewStyle != .list { folderHeader } }
         .nativeDefaultDropDestination(
             title: String(localized: "Drop in \(folderTitle)"),
             isTargeted: browserViewStyle != .desktop && activeFolderDropPath == path
@@ -1205,7 +1329,7 @@ struct FolderPanel: View {
         }
         .searchable(
             text: $vm.query,
-            placement: .navigationBarDrawer(displayMode: .always),
+            placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: "Search"
         )
         .textInputAutocapitalization(.never)
@@ -1228,6 +1352,7 @@ struct FolderPanel: View {
 
     private var folderListContent: some View {
         List {
+            folderHeader.listRowSeparator(.hidden)
             if vm.filtered.isEmpty {
                 CompatibleContentUnavailableView(
                     vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "Folder Empty") : String(localized: "No Results"),
@@ -1235,10 +1360,34 @@ struct FolderPanel: View {
                 )
             } else {
                 ForEach(vm.filtered) { item in
-                    folderItemButton(for: item)
+                    HStack {
+                        if isReordering {
+                            Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
+                                .onDrag { NSItemProvider(object: item.id as NSString) }
+                        }
+                        folderItemButton(for: item)
+                    }.onDrop(of: [.text], isTargeted: nil) { providers in
+                        guard isReordering, vm.query.isEmpty, let provider = providers.first else { return false }
+                        _ = provider.loadObject(ofClass: String.self) { value, _ in
+                            guard let value else { return }
+                            Task { @MainActor in
+                                var items = vm.filtered
+                                guard let from = items.firstIndex(where: { $0.id == value }), let to = items.firstIndex(where: { $0.id == item.id }), from != to else { return }
+                                items.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
+                                CollectionStore.shared.setOrder(items, in: path)
+                            }
+                        }
+                        return true
+                    }
+                }.onMove { offsets, destination in
+                    guard vm.query.isEmpty else { return }
+                    var items = vm.filtered
+                    items.move(fromOffsets: offsets, toOffset: destination)
+                    CollectionStore.shared.setOrder(items, in: path)
                 }
             }
         }
+        .environment(\.editMode, .constant(isReordering ? .active : .inactive))
         .listStyle(.plain)
         .compatibleScrollContentBackgroundHidden()
     }
@@ -1290,13 +1439,33 @@ struct FolderPanel: View {
         ) { }
     }
 
+    private var folderHeader: some View {
+        VStack(spacing: 14) {
+            FolderArtworkView(path: path, librarySongs: container.libraryStore.librarySongs, size: 180, cornerRadius: 12)
+            Text(folderTitle).font(.title.bold())
+            CollectionPlaybackButtons(entry: .folder(path, name: folderTitle),
+                                      shuffle: { playFolder(shuffle: true) }, play: { playFolder(shuffle: false) })
+        }.frame(maxWidth: .infinity).padding(.vertical)
+    }
+
+    private func playFolder(shuffle: Bool) {
+        let songs = vm.filtered.filter { $0.fileType == .music }
+        guard let first = shuffle ? songs.randomElement() : songs.first else { return }
+        Task {
+            await vm.play(first)
+            if container.playbackStore.playback.shuffleEnabled != shuffle { await container.playbackService.toggleShuffle() }
+        }
+    }
+
     private var folderOptionsMenu: some View {
         NativeBrowserOptionsMenu(accessibilityLabel: String(localized: "Folder Options")) {
             UIMenu(children: [
                 BrowserOptionsMenu.section([
                     BrowserOptionsMenu.action("Select", "checkmark.circle") { isSelecting = true },
+                    BrowserOptionsMenu.action("Reorder", "line.3.horizontal") { vm.query = ""; browserViewStyle = .list; isReordering = true },
+                    BrowserOptionsMenu.action("About Folder", "info.circle") { router.present(.fileAbout(path: path)) },
                     BrowserOptionsMenu.action(String(localized: "New Folder"), "folder.badge.plus") { router.present(.createFolder(parentPath: path)) },
-                    BrowserOptionsMenu.action("Import Files", "square.and.arrow.down") { Task { await importFilesFromPicker() } },
+                    BrowserOptionsMenu.action("Import from Files", "square.and.arrow.down") { Task { await importFilesFromPicker() } },
                     BrowserOptionsMenu.action("Settings", "gearshape") { router.present(.settings) }
                 ]),
                 BrowserOptionsMenu.views(selected: browserViewStyle) { browserViewStyle = $0 },
@@ -1311,7 +1480,9 @@ struct FolderPanel: View {
     @ViewBuilder
     private var folderToolbar: some View {
         Group {
-            if isSelecting {
+            if isReordering {
+                Button("Done") { isReordering = false }
+            } else if isSelecting {
                 Button("Move") {
                     router.presentMoveItems(selectedMovableIDs)
                 }
@@ -1409,6 +1580,11 @@ struct FolderPanel: View {
 
     @ViewBuilder
     private func folderItemContextMenu(for item: FileInfo) -> some View {
+        if CollectionStore.shared.references(in: path).contains(item.id) {
+            Button("Remove from Folder", systemImage: "minus.circle", role: .destructive) {
+                CollectionStore.shared.removeReferences([item.id], from: path)
+            }
+        }
         Button("Select", systemImage: "checkmark.circle") {
             isSelecting = true
             selectedItemIDs = [item.id]
@@ -1420,10 +1596,11 @@ struct FolderPanel: View {
             router.presentMoveItems([item.id])
         }
         if !selectedMovableIDs.isEmpty {
-            Button("Move Selected", systemImage: "folder.badge.person.crop") {
+            Button("Move Selected", systemImage: "folder") {
                 router.presentMoveItems(selectedMovableIDs)
             }
         }
+            if item.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: item.id)) } }
     }
 
     private func folderItemMenu(for item: FileInfo) -> UIMenu {
@@ -1440,14 +1617,18 @@ struct FolderPanel: View {
             }
         ]
         if !selectedMovableIDs.isEmpty {
-            actions.append(UIAction(title: String(localized: "Move Selected"), image: UIImage(systemName: "folder.badge.person.crop")) { _ in
+            actions.append(UIAction(title: String(localized: "Move Selected"), image: UIImage(systemName: "folder")) { _ in
                 router.presentMoveItems(selectedMovableIDs)
             })
+        }
+        if item.fileType == .music {
+            actions.append(UIAction(title: String(localized: "Create Radio Station"), image: UIImage(systemName: "dot.radiowaves.left.and.right")) { _ in router.present(.radio(path: item.id)) })
         }
         return UIMenu(children: actions)
     }
 
     private func applySort(_ sort: HomeSortBy) {
+        CollectionStore.shared.clearOrder(in: path)
         container.settingsStore.selectSort(sort)
     }
 
@@ -1615,7 +1796,10 @@ struct PriorityFolderPickerPanel: View {
 
 struct PrioritySlotAboutPanel: View {
     let slot: Int
+    @ObservedObject var settingsStore: SettingsStore
+    @State private var dimBackground = true
     @Environment(\.medioRootContentWidth) private var rootWidth
+    @Environment(\.medioPriorityCardAspectRatio) private var measuredCardAspectRatio
     @Environment(\.medioUsesCompactRootChrome) private var compact
     @EnvironmentObject private var container: AppContainer
     @State private var showCoverSourceDialog = false
@@ -1624,57 +1808,69 @@ struct PrioritySlotAboutPanel: View {
     @State private var showError = false
 
     private var cardAspectRatio: CGFloat {
-        HomePriorityLayoutMetrics.cardAspectRatio(contentWidth: rootWidth, compact: compact)
+        if let measuredCardAspectRatio, measuredCardAspectRatio.isFinite, measuredCardAspectRatio > 0 {
+            return measuredCardAspectRatio
+        }
+        return HomePriorityLayoutMetrics.cardAspectRatio(contentWidth: rootWidth, compact: compact)
     }
 
     private var artworkPath: String? {
-        container.settingsStore.prioritySlotArtworkPath(at: slot)
+        settingsStore.prioritySlotArtworkPath(at: slot)
     }
 
     var body: some View {
         List {
-            Section("Priority Image") {
-                HStack(spacing: 12) {
-                    priorityPreview
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Image-only Priority")
-                        Text("The Home card displays only this image and does not open when tapped. Long press it for options.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+            Section {
+                Toggle("Background", isOn: Binding(get: { settingsStore.showsPriorityBackground(slot) }, set: { settingsStore.priorityBackgroundEnabled[String(slot)] = $0 }))
+                Toggle("Folder", isOn: Binding(get: { settingsStore.showsPriorityFolder(slot) }, set: { settingsStore.priorityFolderEnabled[String(slot)] = $0 }))
+            }
+            Section("Folder") {
+                NavigationLink {
+                    List(container.libraryStore.allItems.filter { $0.isDirectory && FolderDestinationVisibility.isSelectableFolder($0.id) }) { folder in
+                        Button {
+                            settingsStore.assignPriorityFolder(folder.id, to: slot)
+                        } label: {
+                            HStack {
+                                Label(folder.displayName, systemImage: "folder")
+                                Spacer()
+                                if settingsStore.priorityFolderPath(at: slot) == folder.id { Image(systemName: "checkmark") }
+                            }
+                        }
+                        .accessibilityIdentifier("priority_folder_choice_" + folder.id)
                     }
+                    .navigationTitle("Choose Folder")
+                } label: {
+                    CompatibleLabeledContent("Folder", value: settingsStore.priorityFolderPath(at: slot).map { URL(fileURLWithPath: $0).lastPathComponent } ?? String(localized: "Choose Folder"))
                 }
             }
-            Section("Image") {
-                Button(artworkPath == nil ? String(localized: "Choose Image") : String(localized: "Change Image")) {
-                    showCoverSourceDialog = true
+            .disabled(!settingsStore.showsPriorityFolder(slot))
+            Section("Priority Background") {
+                Toggle("Dim Background", isOn: $dimBackground)
+                    .accessibilityIdentifier("priority_dim_background")
+                    .onChange(of: dimBackground) { value in settingsStore.setPriorityBackgroundDimmed(value, at: slot) }
+                priorityPreview
+                Menu {
+                    Button("Choose from Photos") { Task { await pickImage(from: .photos) } }
+                    Button("Choose from Files") { Task { await pickImage(from: .files) } }
+                } label: {
+                    Label(artworkPath == nil ? String(localized: "Choose Image") : String(localized: "Change Image"), systemImage: "photo")
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 if artworkPath != nil {
-                    if container.settingsStore.isPrioritySlotImageOnly(slot) {
-                        Button("Show Folder Card Again") {
-                            container.settingsStore.setPrioritySlotImageOnly(false, at: slot)
-                        }
-                    }
                     Button("Remove Image", role: .destructive) {
-                        container.settingsStore.setPrioritySlotArtworkPath(nil, at: slot)
-                        container.settingsStore.setPrioritySlotImageOnly(false, at: slot)
+                        settingsStore.setPrioritySlotArtworkPath(nil, at: slot)
                     }
                 }
             }
+            .disabled(!settingsStore.showsPriorityBackground(slot))
         }
-        .navigationTitle("Make Priority Image")
-        .confirmationDialog("Priority Image", isPresented: $showCoverSourceDialog) {
-            Button("Choose from Photos") {
-                Task { await pickImage(from: .photos) }
-            }
-            Button("Choose from Files") {
-                Task { await pickImage(from: .files) }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
+        .navigationTitle("Priority Folder")
+        .onAppear { dimBackground = settingsStore.priorityBackgroundIsDimmed(at: slot) }
         .fullScreenCover(item: $pendingCoverCrop) { pending in
             CoverImageCropSheet(
                 image: pending.image,
                 aspectRatio: cardAspectRatio,
+                dimFilter: $dimBackground,
                 onCancel: { pendingCoverCrop = nil },
                 onUse: { image in
                     applyImage(image)
@@ -1696,7 +1892,9 @@ struct PrioritySlotAboutPanel: View {
                 .interpolation(.high)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
-                .frame(width: 88, height: 88 / cardAspectRatio)
+                .frame(width: 220, height: 220 / cardAspectRatio)
+                .overlay(Color.black.opacity(dimBackground ? HomePriorityLayoutMetrics.backgroundDimOpacity : 0))
+                .overlay { Label("Folder", systemImage: "folder").font(.headline).foregroundStyle(.white).padding(8).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 8)) }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
         } else {
             Image(systemName: "folder.badge.plus")
@@ -1728,8 +1926,9 @@ struct PrioritySlotAboutPanel: View {
         do {
             let data = image.jpegData(compressionQuality: 0.92) ?? image.pngData() ?? Data()
             let artworkPath = try VisualArtworkOverrideStore.saveArtwork(data)
-            container.settingsStore.setPrioritySlotArtworkPath(artworkPath, at: slot)
-            container.settingsStore.setPrioritySlotImageOnly(true, at: slot)
+            settingsStore.setPrioritySlotArtworkPath(artworkPath, at: slot)
+            settingsStore.setPrioritySlotImageOnly(false, at: slot)
+            settingsStore.setPriorityBackgroundDimmed(dimBackground, at: slot)
         } catch {
             errorMessage = error.localizedDescription
             showError = true
@@ -1748,12 +1947,13 @@ struct MoveItemPanel: View {
     private var destinationFolders: [FileInfo] {
         let fileMoveService = FileMoveService()
         var folders: [FileInfo] = []
+        folders.append(contentsOf: CollectionStore.shared.homeItems)
         folders.append(contentsOf: container.libraryStore.allItems.filter(\.isDirectory))
 
         var seen: Set<String> = []
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return folders.filter { folder in
-            guard FolderDestinationVisibility.isSelectableFolder(folder.id) else { return false }
+            guard folder.id.hasPrefix("medio://playlist/") || FolderDestinationVisibility.isSelectableFolder(folder.id) else { return false }
             guard seen.insert(folder.id).inserted else { return false }
             guard fileMoveService.canMove(paths, toFolder: folder.id) else { return false }
             guard !normalizedQuery.isEmpty else { return true }
@@ -1879,31 +2079,83 @@ struct CreateFolderScreen: View {
     }
 }
 
+
+/// Supplies server data to the same album page used by the device library.
+struct RemoteAlbumPanel: View {
+    @StateObject private var vm: AlbumViewModel
+    @ObservedObject private var sources = ExternalSourceStore.shared
+    @ObservedObject private var online = OnlineAccessStore.shared
+    let name: String
+    let artist: String?
+    init(serverID: UUID, albumID: String, name: String, coverID: String?, artist: String?, container: AppContainer) {
+        self.name = name; self.artist = artist
+        _vm = StateObject(wrappedValue: AlbumViewModel(name: name, artistName: artist,
+            libraryStore: container.libraryStore, playbackService: container.playbackService,
+
+            lyricsRepository: container.lyricsRepository, includingServerID: serverID))
+    }
+    var body: some View {
+        AlbumPanel(vm: vm, name: name, artistName: artist)
+    }
+}
+
+/// Supplies server data to the same artist page used by the device library.
+struct RemoteArtistPanel: View {
+    @StateObject private var vm: ArtistViewModel
+    @ObservedObject private var sources = ExternalSourceStore.shared
+    @ObservedObject private var online = OnlineAccessStore.shared
+    let name: String
+    init(serverID: UUID, artistID: String, name: String, coverID: String?, container: AppContainer) {
+        self.name = name
+        _vm = StateObject(wrappedValue: ArtistViewModel(name: name, libraryStore: container.libraryStore,
+            playbackService: container.playbackService, settingsStore: container.settingsStore,
+
+            lyricsRepository: container.lyricsRepository, includingServerID: serverID))
+    }
+    var body: some View {
+        ArtistPanel(vm: vm, name: name)
+    }
+}
+
+private extension View {
+    @ViewBuilder func collectionSongDrag(_ song: FileInfo) -> some View {
+        if RemoteMediaIdentity(song.id) == nil { medioNativeDrag(song) }
+        else { self }
+    }
+}
+
 struct AlbumPanel: View {
+    @ObservedObject private var sources = ExternalSourceStore.shared
     @ObservedObject var vm: AlbumViewModel
     let name: String
     let artistName: String?
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
 
+
     var body: some View {
-        Group {
+        GeometryReader { geometry in
             List {
                 Section {
                     albumHeader
                         .frame(maxWidth: .infinity)
                         .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 18, trailing: 0))
                         .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
-                if vm.filtered.isEmpty {
+                if vm.remoteLoading && vm.filtered.isEmpty {
+                    HStack(spacing: 10) { ProgressView(); Text("Loading from Server…").foregroundStyle(.secondary) }
+                } else if vm.isSearchingLyrics && vm.filtered.isEmpty {
+                    HStack(spacing: 10) { ProgressView(); Text("Searching Lyrics…").foregroundStyle(.secondary) }
+                } else if vm.filtered.isEmpty && vm.remoteError == nil {
                     Section("Music Files") {
                         CompatibleContentUnavailableView(
-                            vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Music Files") : String(localized: "No Results"),
-                            systemImage: "music.note"
+                            vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (vm.searchScope == .lyrics ? String(localized: "No Lyrics Available") : String(localized: "No Music Files")) : String(localized: "No Results"),
+                            systemImage: vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (vm.searchScope == .lyrics ? "quote.bubble" : "music.note") : "magnifyingglass"
                         )
                     }
                 } else {
-                    ForEach(AlbumTrackOrdering.sections(for: vm.filtered)) { trackSection in
+                    ForEach(trackSections) { trackSection in
                         Section(trackSection.title ?? String(localized: "Music Files")) {
                             ForEach(trackSection.songs) { song in
                                 Button {
@@ -1911,49 +2163,65 @@ struct AlbumPanel: View {
                                         await vm.play(song)
                                     }
                                 } label: {
-                                    AlbumTrackRow(item: song)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        AlbumTrackRow(item: song)
+                                        if let match = vm.lyricMatches[song.id] { SearchLyricSnippet(match: match) }
+                                        else if let reason = vm.songMatchReason(song) {
+                                            Text(reason).font(.caption).foregroundStyle(.secondary)
+                                                .padding(.leading, 56).fixedSize(horizontal: false, vertical: true)
+                                        }
+                                    }
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .listRowBackground(Color.clear)
                                 .accessibilityLabel(song.displayName)
-                                .medioNativeDrag(song)
+                                .accessibilityValue(vm.lyricMatches[song.id]?.line ?? vm.songMatchReason(song) ?? "")
+                                .collectionSongDrag(song)
                                 .contextMenu {
                                     Button(song.medioAboutActionTitle, systemImage: "info.circle") {
                                         router.present(.fileAbout(path: song.id))
                                     }
+            if song.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: song.id)) } }
                                 }
                             }
                         }
                     }
                 }
-                Section("About \(name)") {
-                    CompatibleLabeledContent(String(localized: "Tracks"), value: "\(vm.metadata.songCountInAlbumFolders)")
-                    CompatibleLabeledContent(String(localized: "Artist"), value: localizedMediaPlaceholder(vm.metadata.subtitleArtist))
-                    CompatibleLabeledContent(String(localized: "Year"), value: vm.metadata.subtitleYear)
-                    CompatibleLabeledContent(String(localized: "Genre"), value: vm.metadata.genre)
-                    CompatibleLabeledContent(String(localized: "Credits"), value: vm.metadata.credits)
+                if vm.isRemote {
+                    remoteCollectionStatus
+                }
+                Section("About Album") {
+                    LockedInfoRow(String(localized: "Tracks"), value: "\(vm.songs.count)")
+                    LockedInfoRow(String(localized: "Artist"), value: localizedMediaPlaceholder(vm.metadata.subtitleArtist))
+                    LockedInfoRow(String(localized: "Year"), value: vm.metadata.subtitleYear)
+                    LockedInfoRow(String(localized: "Genre"), value: vm.metadata.genre)
+                    LockedInfoRow(String(localized: "Credits"), value: vm.metadata.credits)
                 }
             }
             .listStyle(.plain)
-            .searchable(
-                text: $vm.query,
-                placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Search"
-            )
+            .medioArtworkListBackground()
+            .background(Color(.systemBackground).ignoresSafeArea())
+            .neutralCollectionChrome()
             .textInputAutocapitalization(.never)
             .disableAutocorrection(true)
-            .navigationTitle(localizedMediaPlaceholder(name))
+            .task(id: "\(sources.revision)/\(OnlineAccessStore.shared.masterEnabled)/\(sources.useDeviceLibrary)") { await vm.loadUnified() }
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                CircularTrailingToolbarItem {
-                    ToolbarGlassMenu(accessibilityLabel: String(localized: "Album Options")) {
+            .onChange(of: vm.query) { _ in if vm.isRemote { vm.recompute() } }
+            .searchable(text: $vm.query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search songs or lyrics in this album")
+            .safeAreaInset(edge: .top, spacing: 0) {
+                SearchScopeChips(scope: $vm.searchScope, scopes: [.songs, .lyrics], sort: $vm.searchSort, query: vm.query, defaultSortTitle: vm.query.isEmpty ? String(localized: "Track Order") : String(localized: "Relevance"))
+            }
+            .browserOptionsToolbar {
+                ToolbarGlassMenu(accessibilityLabel: String(localized: "Album Options")) {
+                    if vm.isRemote {
+                        Button("Manage Library Sources", systemImage: "externaldrive") { router.present(.externalServerSettings) }
+                    } else {
                         Button("About Album", systemImage: "info.circle") {
-                            if let artistName {
-                                router.present(.artistAlbumAbout(artistName: artistName, albumName: name))
-                            } else {
-                                router.present(.albumAbout(name: name))
-                            }
+                            if let artistName { router.present(.artistAlbumAbout(artistName: artistName, albumName: name)) }
+                            else { router.present(.albumAbout(name: name)) }
                         }
                     }
                 }
@@ -1961,34 +2229,57 @@ struct AlbumPanel: View {
         }
     }
 
+    private var trackSections: [AlbumTrackSection] {
+        (vm.searchSort == .title || !vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ? [AlbumTrackSection(id: "search", title: nil, songs: vm.filtered)]
+            : AlbumTrackOrdering.sections(for: vm.filtered)
+    }
+
     private var albumHeader: some View {
-        AlbumHeaderArtwork(
-            subtitle: albumHeroSubtitle,
-            songs: vm.songs
-        )
+        AlbumHeaderArtwork(title: localizedMediaPlaceholder(name), subtitle: albumHeroSubtitle, songs: vm.songs, artworkPath: vm.artworkPath) {
+            CollectionPlaybackButtons(entry: .album(name, artist: artistName), disabled: vm.filtered.isEmpty, songs: vm.filtered,
+                shuffle: { Task { if let first = vm.filtered.randomElement() { await vm.play(first); if !container.playbackStore.playback.shuffleEnabled { await container.playbackService.toggleShuffle() } } } },
+                play: { Task { if let first = vm.filtered.first { await vm.play(first); if container.playbackStore.playback.shuffleEnabled { await container.playbackService.toggleShuffle() } } } })
+        }
+    }
+
+    @ViewBuilder private var remoteCollectionStatus: some View {
+        if let error = vm.remoteError {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(error, systemImage: "exclamationmark.icloud").foregroundStyle(.secondary)
+                Button("Retry") { Task { await vm.reloadRemote() } }
+            }
+        } else if vm.remoteHasMore {
+            HStack { Spacer(); ProgressView(); Spacer() }
+                .task(id: vm.remoteRevision) { await vm.loadMoreRemote() }
+                .accessibilityIdentifier("album_loading_more")
+        }
     }
 
     private var albumHeroSubtitle: String {
         let artist = vm.metadata.subtitleArtist == "NA" ? nil : localizedMediaPlaceholder(vm.metadata.subtitleArtist)
         let year = vm.metadata.subtitleYear == "NA" ? nil : vm.metadata.subtitleYear
-        let tracks = String(localized: "\(vm.metadata.songCountInAlbumFolders) songs")
-        return [artist, year, tracks]
+        let genre = vm.metadata.genre == "NA" ? nil : vm.metadata.genre
+        return [artist, genre, year]
             .compactMap { $0 }
             .joined(separator: " • ")
     }
 
 }
 
-private struct AlbumHeaderArtwork: View {
+private struct AlbumHeaderArtwork<Controls: View>: View {
+    let title: String
     let subtitle: String
     let songs: [FileInfo]
+    var artworkPath: String? = nil
+    @ViewBuilder var controls: () -> Controls
     private let artworkCache: ArtworkCache = .shared
     @State private var representativeOverride: VisualMetadataOverride?
     @State private var artworkRevision = 0
     @State private var fullResolutionArtwork: UIImage?
 
     private var representativePath: String? {
-        songs.first?.id
+        artworkPath ?? songs.first?.id
     }
 
     private var artwork: UIImage? {
@@ -2000,36 +2291,18 @@ private struct AlbumHeaderArtwork: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(spacing: 14) {
             Group {
-                if let artwork {
-                    MediaCoverArtwork(image: artwork)
-                        .frame(maxWidth: .infinity)
-                } else {
-                    ZStack {
-                        Color(.systemGray5)
-                        Image(systemName: "square.stack")
-                            .font(.system(size: 72, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .aspectRatio(1, contentMode: .fit)
-                }
+                if let artwork { Image(uiImage: artwork).resizable().scaledToFit() }
+                else { Image(systemName: "square.stack").resizable().scaledToFit().padding(50) }
             }
-
-            Text(subtitle)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(3)
-                .multilineTextAlignment(.leading)
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, 16)
-
-            Divider()
-                .padding(.horizontal, 16)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.systemBackground))
+            .frame(width: 240, height: 240).clipShape(RoundedRectangle(cornerRadius: 12))
+            Text(title).font(.title.bold()).multilineTextAlignment(.center)
+            Text(subtitle).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            controls()
+        }.padding(24).frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("album_header")
         .task(id: representativePath) {
             loadOverride()
             fullResolutionArtwork = nil
@@ -2064,7 +2337,7 @@ private struct AlbumTrackRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             if indicatorScopes & PlaybackIndicatorScope.songs.rawValue != 0, playbackStore.nowPlaying?.id == item.id {
-                NowPlayingAudioVisualizerArtwork(isPlaying: playbackStore.isPlaying, levels: playbackStore.audioLevels)
+                LivePlaybackArtwork(isPlaying: playbackStore.isPlaying, spectrum: playbackStore.spectrum)
             } else if let trackNumber = displayTrackNumber {
                 Text(trackNumber)
                     .font(.headline.monospacedDigit())
@@ -2093,6 +2366,7 @@ private struct AlbumTrackRow: View {
             }
         }
         .padding(.vertical, displayTrackNumber == nil ? 0 : 4)
+        .prepareVisibleRemoteSong(item)
     }
 
     private var displayTrackNumber: String? {
@@ -2108,7 +2382,7 @@ private struct AlbumTrackRow: View {
     }
 }
 
-private struct SongTitleAndDurationRow: View {
+struct SongTitleAndDurationRow: View {
     let item: FileInfo
 
     var body: some View {
@@ -2133,6 +2407,7 @@ private struct SongTitleAndDurationRow: View {
             }
         }
         .padding(.vertical, 4)
+        .prepareVisibleRemoteSong(item)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -2153,10 +2428,14 @@ struct AlbumAboutPanel: View {
     @ObservedObject var vm: AlbumViewModel
     let name: String
     @EnvironmentObject private var container: AppContainer
+    @State private var albumInfo: AlbumOnlineInfo?
+    @State private var showingAlbumChoices = false
     @State private var showEditMetadata = false
+    @State private var selectedMetadataField: EditableMetadataField?
     @State private var showCoverSourceDialog = false
     @State private var pendingCoverCrop: PendingCoverCrop?
     @State private var representativeOverride: VisualMetadataOverride?
+    @State private var representativeOriginal: FileInfo?
     @State private var errorMessage: String?
     @State private var showError = false
 
@@ -2165,7 +2444,7 @@ struct AlbumAboutPanel: View {
 
     var body: some View {
         List {
-            Section("About \(name)") {
+            Section(albumInfo?.aboutTitle ?? String(localized: "About Album")) {
                 Button {
                     showCoverSourceDialog = true
                 } label: {
@@ -2193,12 +2472,18 @@ struct AlbumAboutPanel: View {
                 editableMetadataRow(String(localized: "Genre"), value: representativeOverride?.genre ?? vm.metadata.genre)
                 editableMetadataRow(String(localized: "Year"), value: representativeOverride?.year ?? vm.metadata.subtitleYear)
             }
-            Section("Properties") {
-                CompatibleLabeledContent(String(localized: "Tracks"), value: "\(vm.metadata.songCountInAlbumFolders)")
-                CompatibleLabeledContent(String(localized: "Credits"), value: vm.metadata.credits)
-            }
+            AlbumOnlineSection(album: name, artist: vm.songs.first?.albumArtist ?? vm.songs.first?.author ?? vm.metadata.subtitleArtist,
+                localCount: vm.songs.count, info: $albumInfo, showingChoices: $showingAlbumChoices)
+
         }
-        .navigationTitle("About \(name)")
+        .navigationTitle(albumInfo?.aboutTitle ?? String(localized: "About Album"))
+        .onDisappear {
+            guard !showEditMetadata, !showingAlbumChoices, pendingCoverCrop == nil, !showCoverSourceDialog, let albumInfo else { return }
+            do {
+                try AlbumInformationStore.shared.save(albumInfo, album: name,
+                    artist: vm.songs.first?.albumArtist ?? vm.songs.first?.author ?? vm.metadata.subtitleArtist)
+            } catch { errorMessage = error.localizedDescription; showError = true }
+        }
         .fullScreenCover(isPresented: $showEditMetadata, onDismiss: loadOverride) {
             EditMetadataView(
                 title: "Edit \(name)",
@@ -2210,7 +2495,7 @@ struct AlbumAboutPanel: View {
                     .genre: vm.metadata.genre == "NA" ? "" : vm.metadata.genre,
                     .year: vm.metadata.subtitleYear == "NA" ? "" : vm.metadata.subtitleYear
                 ],
-                fields: [.album, .artist, .genre, .year]
+                fields: selectedMetadataField.map { [$0] } ?? [.album, .artist, .genre, .year]
             )
         }
         .fullScreenCover(item: $pendingCoverCrop) { pending in
@@ -2244,6 +2529,7 @@ struct AlbumAboutPanel: View {
         }
         .task(id: filePaths.joined(separator: "|")) {
             loadOverride()
+            if let representativePath { representativeOriginal = await FileMetadataReader.fileInfo(for: URL(fileURLWithPath: representativePath)) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .medioVisualMetadataOverridesDidChange)) { _ in
             loadOverride()
@@ -2251,12 +2537,13 @@ struct AlbumAboutPanel: View {
     }
 
     private func editableMetadataRow(_ label: String, value: String) -> some View {
-        Button {
+        let field = EditableMetadataField.allCases.first { $0.label == label } ?? .title
+        let originals: [EditableMetadataField: String?] = [.album: representativeOriginal?.album, .artist: representativeOriginal?.author, .genre: representativeOriginal?.genre, .year: representativeOriginal?.year]
+        return SourcedInfoRow(title: label, original: originals[field] ?? nil, userValue: field.value(in: representativeOverride),
+            source: representativeOriginal?.embeddedMetadataFields?.contains(field.rawValue) == true ? .embedded : .app) {
+            selectedMetadataField = field
             showEditMetadata = true
-        } label: {
-            CompatibleLabeledContent(label, value: value)
         }
-        .buttonStyle(.plain)
     }
 
     private func loadOverride() {
@@ -2302,75 +2589,134 @@ struct AlbumAboutPanel: View {
 }
 
 struct ArtistPanel: View {
+    @ObservedObject private var sources = ExternalSourceStore.shared
     @ObservedObject var vm: ArtistViewModel
     let name: String
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        Group {
+        GeometryReader { geometry in
             List {
                 Section {
-                    artistHeader
+                    VStack(spacing: 0) {
+                        artistHeader
+                    }
                         .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 14, trailing: 0))
                         .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
-                if !vm.filteredMostPlayedSongs.isEmpty {
-                    Section("Most Played Songs") {
+                if vm.query.isEmpty && vm.searchScope == .all && !vm.filteredMostPlayedSongs.isEmpty {
+                    Section("Top Songs") {
                         ForEach(vm.filteredMostPlayedSongs) { song in
                             artistSongButton(for: song)
                         }
                     }
                 }
-                if !vm.filteredAlbums.isEmpty {
+                if !vm.discography.isEmpty || (vm.remoteHasMoreAlbums && (vm.searchScope == .all || vm.searchScope == .albums)) {
                     Section("Discography") {
-                        ForEach(vm.filteredAlbums) { album in
+                        ForEach(vm.discography) { album in
                             Button {
-                                router.push(.artistAlbum(artistName: name, albumName: album.name))
+                                switch album {
+                                case .local(let value): router.push(.artistAlbum(artistName: name, albumName: value.name))
+                                case .remote(let serverID, let value):
+                                    router.push(.externalAlbum(serverID: serverID, albumID: value.id, title: value.title, coverID: value.coverID, artist: value.artist ?? name))
+                                }
                             } label: {
-                                ArtistAlbumCard(album: album)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ArtistAlbumCard(album: album)
+                                    if let reason = albumMatchReason(album) { Text(reason).font(.caption).foregroundStyle(.secondary) }
+                                }
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(album.title)
+                            .accessibilityIdentifier("artist_album_" + album.id)
+        .listRowBackground(Color.clear)
                             .contextMenu {
-                                Button("About \(album.name)", systemImage: "rectangle.stack") {
-                                    router.present(.artistAlbumAbout(artistName: name, albumName: album.name))
+                                if case .local(let value) = album {
+                                    Button("About Album", systemImage: "info.circle") {
+                                        router.present(.artistAlbumAbout(artistName: name, albumName: value.name))
+                                    }
                                 }
                             }
                         }
+                        if vm.remoteHasMoreAlbums {
+                            HStack { Spacer(); ProgressView(); Spacer() }
+                                .task(id: vm.remoteRevision) { await vm.loadMoreRemoteAlbums() }
+                                .accessibilityIdentifier("artist_albums_loading_more")
+                        }
+                    }
+                } else if vm.searchScope == .albums && vm.remoteError == nil {
+                    Section("Discography") {
+                        if vm.remoteLoading {
+                            HStack(spacing: 10) { ProgressView(); Text("Loading from Server…").foregroundStyle(.secondary) }
+                        } else {
+                            CompatibleContentUnavailableView(String(localized: "No Results"), systemImage: "magnifyingglass")
+                        }
                     }
                 }
+                if vm.isRemote {
+                    remoteStatus
+                }
+                if vm.searchScope != .albums {
                 Section("All Music") {
-                    if vm.filtered.isEmpty {
+                    if vm.remoteLoading && vm.filtered.isEmpty {
+                        HStack(spacing: 10) { ProgressView(); Text("Loading from Server…").foregroundStyle(.secondary) }
+                    } else if vm.isSearchingLyrics && vm.filtered.isEmpty {
+                    HStack(spacing: 10) { ProgressView(); Text("Searching Lyrics…").foregroundStyle(.secondary) }
+                } else if vm.filtered.isEmpty && vm.remoteError == nil {
                         CompatibleContentUnavailableView(
-                            vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Music") : String(localized: "No Results"),
-                            systemImage: "music.note"
+                            vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (vm.searchScope == .lyrics ? String(localized: "No Lyrics Available") : String(localized: "No Music")) : String(localized: "No Results"),
+                            systemImage: vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (vm.searchScope == .lyrics ? "quote.bubble" : "music.note") : "magnifyingglass"
                         )
                     } else {
                         ForEach(vm.filtered) { song in
                             artistSongButton(for: song)
                         }
                     }
+                    if vm.remoteHasMoreSongs {
+                        HStack { Spacer(); ProgressView(); Spacer() }
+                            .task(id: vm.remoteRevision) { await vm.loadMoreRemoteSongs() }
+                            .accessibilityIdentifier("artist_songs_loading_more")
+                    }
+                }
                 }
             }
             .listStyle(.plain)
-            .searchable(
-                text: $vm.query,
-                placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Search"
-            )
+            .medioArtworkListBackground()
+            .background(Color(.systemBackground).ignoresSafeArea())
+            .neutralCollectionChrome()
+
             .textInputAutocapitalization(.never)
             .disableAutocorrection(true)
-            .navigationTitle(localizedMediaPlaceholder(name))
+            .task(id: "\(sources.revision)/\(OnlineAccessStore.shared.masterEnabled)/\(sources.useDeviceLibrary)") { await vm.loadUnified() }
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                CircularTrailingToolbarItem {
-                    ToolbarGlassMenu(accessibilityLabel: String(localized: "Artist Options")) {
-                        Button("About Artist", systemImage: "person") {
-                            router.present(.artistAbout(name: name))
-                        }
+            .onChange(of: vm.query) { _ in if vm.isRemote { vm.recompute() } }
+            .searchable(text: $vm.query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search this artist’s songs, albums or lyrics")
+            .safeAreaInset(edge: .top, spacing: 0) {
+                SearchScopeChips(scope: $vm.searchScope, scopes: [.all, .songs, .albums, .lyrics], sort: $vm.searchSort, query: vm.query)
+            }
+            .browserOptionsToolbar {
+                ToolbarGlassMenu(accessibilityLabel: String(localized: "Artist Options")) {
+                    if vm.isRemote {
+                        Button("Manage Library Sources", systemImage: "externaldrive") { router.present(.externalServerSettings) }
+                    } else {
+                        Button("About Artist", systemImage: "info.circle") { router.present(.artistAbout(name: name)) }
                     }
                 }
             }
+        }
+    }
+
+    private func albumMatchReason(_ entry: ArtistDiscographyEntry) -> String? {
+        switch entry {
+        case .local(let album): return vm.albumMatchReason(album)
+        case .remote(_, let item):
+            let text = SmartLibrarySearch.shared.plan(vm.query.medioSearchNormalized).text
+            return !vm.query.isEmpty && !item.title.medioSearchNormalized.contains(text)
+                ? String(localized: "Includes matching songs") : nil
         }
     }
 
@@ -2380,80 +2726,74 @@ struct ArtistPanel: View {
                 await vm.play(song)
             }
         } label: {
-            SongTitleAndDurationRow(item: song)
+            VStack(alignment: .leading, spacing: 6) {
+                SongTitleAndDurationRow(item: song)
+                if let match = vm.lyricMatches[song.id] { SearchLyricSnippet(match: match) }
+                else if let reason = vm.songMatchReason(song) {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                        .padding(.leading, 56).fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .buttonStyle(.plain)
+        .listRowBackground(Color.clear)
         .accessibilityLabel(song.displayName)
-        .medioNativeDrag(song)
+                                .accessibilityValue(vm.lyricMatches[song.id]?.line ?? vm.songMatchReason(song) ?? "")
+        .collectionSongDrag(song)
         .contextMenu {
             Button(song.medioAboutActionTitle, systemImage: "info.circle") {
                 router.present(.fileAbout(path: song.id))
+            }
+            if song.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: song.id)) } }
+        }
+    }
+
+    @ViewBuilder private var remoteStatus: some View {
+        if let error = vm.remoteError {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(error, systemImage: "exclamationmark.icloud").foregroundStyle(.secondary)
+                Button("Retry") { Task { await vm.reloadRemote() } }
             }
         }
     }
 
     private var artistHeader: some View {
-        ArtistHeaderArtwork(
-            subtitle: String(localized: "\(vm.albums.count) releases") + " • " + String(localized: "\(vm.songs.count) songs"),
-            image: vm.artistImage
-        )
+        VStack(spacing: 18) {
+            ArtistHeaderArtwork(name: localizedMediaPlaceholder(name), image: vm.artistImage, playDisabled: vm.filtered.isEmpty) { }
+            CollectionPlaybackButtons(entry: .artist(name), disabled: vm.filtered.isEmpty, songs: vm.filtered,
+                shuffle: { Task { if let song = vm.filtered.randomElement() { await vm.play(song); if !container.playbackStore.playback.shuffleEnabled { await container.playbackService.toggleShuffle() } } } },
+                play: { Task { if let song = vm.filtered.first { await vm.play(song); if container.playbackStore.playback.shuffleEnabled { await container.playbackService.toggleShuffle() } } } })
+        }
     }
+
 }
 
 private struct ArtistHeaderArtwork: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    let subtitle: String
+    let name: String
     let image: UIImage?
-
-    private var heroHeight: CGFloat {
-        horizontalSizeClass == .compact ? 320 : 360
-    }
-
+    var playDisabled = false
+    let play: () -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack {
-                Group {
-                    if let image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                    } else {
-                        ZStack {
-                            Color(.systemGray5)
-                            Image(systemName: "person.fill")
-                                .font(.system(size: 72, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: heroHeight)
-                .clipped()
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: heroHeight)
-            .clipped()
+        VStack(spacing: 18) {
+            Group {
+                if let image { Image(uiImage: image).resizable().scaledToFill() }
+                else { Image(systemName: "person.fill").resizable().scaledToFit().padding(50) }
+            }.frame(width: 220, height: 220).clipShape(Circle())
+            Text(name).font(.largeTitle.bold()).multilineTextAlignment(.center)
 
-            Text(subtitle)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, 16)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.systemBackground))
+        }.padding(24).frame(maxWidth: .infinity)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("artist_header")
     }
 }
 
 private struct ArtistAlbumCard: View {
-    let album: ShadowAlbum
+    let album: ArtistDiscographyEntry
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
-            if let firstSong = album.songs.first {
-                SongArtworkView(path: firstSong.id, size: 76, cornerRadius: 12)
+            if let path = album.artworkPath {
+                SongArtworkView(path: path, size: 76, cornerRadius: 12)
             } else {
                 Image(systemName: "square.stack")
                     .font(.system(size: 28, weight: .medium))
@@ -2463,7 +2803,7 @@ private struct ArtistAlbumCard: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(localizedMediaPlaceholder(album.name))
+                Text(localizedMediaPlaceholder(album.title))
                     .font(.headline)
                     .foregroundStyle(.primary)
                     .lineLimit(nil)
@@ -2476,7 +2816,7 @@ private struct ArtistAlbumCard: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let year = album.releaseYear {
+                if let year = album.year {
                     Text(year)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -2489,11 +2829,12 @@ private struct ArtistAlbumCard: View {
     }
 
     private var detailText: String {
+        guard case .local(let value) = album else { return String(localized: "Album") }
         var parts = [
-            album.releaseKind.rawValue,
-            String(localized: "\(album.songs.count) songs")
+            value.releaseKind.rawValue,
+            String(localized: "\(value.songs.count) songs")
         ]
-        if let duration = album.totalDurationMs {
+        if let duration = value.totalDurationMs {
             parts.append(Self.formattedDuration(duration))
         }
         return parts.joined(separator: " • ")
@@ -2515,10 +2856,14 @@ struct ArtistAboutPanel: View {
     @ObservedObject var vm: ArtistViewModel
     let name: String
     @EnvironmentObject private var container: AppContainer
+    @ObservedObject private var countries = ArtistCountryStore.shared
+    @State private var showCountryEditor = false
     @State private var showEditMetadata = false
+    @State private var selectedMetadataField: EditableMetadataField?
     @State private var showCoverSourceDialog = false
     @State private var pendingCoverCrop: PendingCoverCrop?
     @State private var representativeOverride: VisualMetadataOverride?
+    @State private var representativeOriginal: FileInfo?
     @State private var cachedArtistImage: UIImage?
     @State private var errorMessage: String?
     @State private var showError = false
@@ -2551,15 +2896,28 @@ struct ArtistAboutPanel: View {
                 .buttonStyle(.plain)
 
                 editableMetadataRow(String(localized: "Artist"), value: representativeOverride?.artist ?? name)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Country").font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 8)
+                    CategoryValueFlow {
+                        ForEach(countries.details(for: name)) { detail in
+                            SourceValueHighlight(value: detail.value, source: detail.source, locked: detail.source != .user,
+                                subdued: detail.source != .user && countries.details(for: name).contains { $0.source == .user })
+                        }
+                    }
+                    Button { showCountryEditor = true } label: { Image(systemName: "pencil") }.accessibilityLabel("Edit Country")
+                }
+
                 editableMetadataRow(String(localized: "Genre"), value: representativeOverride?.genre ?? commonGenre)
                 editableMetadataRow(String(localized: "Year"), value: representativeOverride?.year ?? commonYear)
             }
             Section("Properties") {
-                CompatibleLabeledContent("Songs", value: "\(vm.songs.count)")
-                CompatibleLabeledContent(String(localized: "Releases"), value: "\(vm.albums.count)")
+                LockedInfoRow("Songs", value: "\(vm.songs.count)")
+                LockedInfoRow(String(localized: "Releases"), value: "\(vm.albums.count)")
             }
         }
         .navigationTitle("About Artist")
+        .fullScreenCover(isPresented: $showCountryEditor) { CountryEditor(artist: name) }
         .fullScreenCover(isPresented: $showEditMetadata, onDismiss: loadOverride) {
             EditMetadataView(
                 title: String(localized: "Edit Artist"),
@@ -2570,7 +2928,7 @@ struct ArtistAboutPanel: View {
                     .genre: commonGenre == "NA" ? "" : commonGenre,
                     .year: commonYear == "NA" ? "" : commonYear
                 ],
-                fields: [.artist, .genre, .year]
+                fields: selectedMetadataField.map { [$0] } ?? [.artist, .genre, .year]
             )
         }
         .fullScreenCover(item: $pendingCoverCrop) { pending in
@@ -2609,6 +2967,7 @@ struct ArtistAboutPanel: View {
         }
         .task(id: "\(name)|\(filePaths.joined(separator: "|"))") {
             loadOverride()
+            if let representativePath { representativeOriginal = await FileMetadataReader.fileInfo(for: URL(fileURLWithPath: representativePath)) }
             await reloadArtistImageState()
         }
         .onReceive(NotificationCenter.default.publisher(for: .medioVisualMetadataOverridesDidChange)) { _ in
@@ -2647,17 +3006,18 @@ struct ArtistAboutPanel: View {
     }
 
     private var canFetchOnlineArtistPhoto: Bool {
-        container.settingsStore.appCanConnectToInternet
+        OnlineAccessStore.shared.allows(.artistLookup)
             && ArtistProfileLookupPolicy.canFetchOnlineImage(for: name)
     }
 
     private func editableMetadataRow(_ label: String, value: String) -> some View {
-        Button {
+        let field = EditableMetadataField.allCases.first { $0.label == label } ?? .title
+        let originals: [EditableMetadataField: String?] = [.artist: representativeOriginal?.author, .genre: representativeOriginal?.genre, .year: representativeOriginal?.year]
+        return SourcedInfoRow(title: label, original: originals[field] ?? nil, userValue: field.value(in: representativeOverride),
+            source: representativeOriginal?.embeddedMetadataFields?.contains(field.rawValue) == true ? .embedded : .app) {
+            selectedMetadataField = field
             showEditMetadata = true
-        } label: {
-            CompatibleLabeledContent(label, value: value)
         }
-        .buttonStyle(.plain)
     }
 
     private func loadOverride() {
@@ -2762,6 +3122,7 @@ struct FolderBrowserScreen: View {
                     Button(item.medioAboutActionTitle, systemImage: "info.circle") {
                         router.present(.fileAbout(path: item.id))
                     }
+            if item.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: item.id)) } }
                     Button("Move", systemImage: "folder") {
                         router.presentMoveItems([item.id])
                     }

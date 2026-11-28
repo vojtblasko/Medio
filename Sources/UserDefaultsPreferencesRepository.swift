@@ -56,7 +56,7 @@ actor UserDefaultsPreferencesRepository: PreferencesRepository {
         do {
             return try SettingsPersistence.load(from: defaults) ?? .defaults
         } catch {
-            AppLog.persistence.error("Settings data is corrupt: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Settings data is corrupt: \(error.localizedDescription, privacy: .private)")
             defaults.removeObject(forKey: SettingsPersistence.key)
             return .defaults
         }

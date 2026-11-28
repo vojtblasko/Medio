@@ -3,6 +3,7 @@ import Network
 import Combine
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 @preconcurrency import AVFoundation
 import Darwin
 import CoreImage
@@ -46,8 +47,15 @@ final class LocalAudioSharing: ObservableObject {
 
     init(playbackStore: PlaybackStore) {
         self.playbackStore = playbackStore
-        subscription = playbackStore.$playback.sink { [weak self] playback in
+        subscription = playbackStore.clock.$value.sink { [weak self] playback in
             self?.update(playback: playback)
+        }
+    }
+
+    @Published var encryptionEnabled = UserDefaults.standard.bool(forKey: "medio.sharing.encryptionEnabled") {
+        didSet {
+            UserDefaults.standard.set(encryptionEnabled, forKey: "medio.sharing.encryptionEnabled")
+            if isEnabled { stop(); start() }
         }
     }
 
@@ -57,14 +65,14 @@ final class LocalAudioSharing: ObservableObject {
             status = String(localized: "Connect to Wi-Fi to share audio.")
             return
         }
-        let identity: SharingTLSIdentity
-        do { identity = try SharingTLSIdentity.make(host: host) }
+        let identity: SharingTLSIdentity?
+        do { identity = encryptionEnabled ? try SharingTLSIdentity.make(host: host) : nil }
         catch {
             status = String(localized: "Could not create the encrypted sharing session. Please try again.")
             return
         }
         tlsIdentity = identity
-        certificateFingerprint = identity.fingerprint
+        certificateFingerprint = identity?.fingerprint ?? ""
         sessionID = UUID()
         let id = sessionID
         accessCode = String(format: "%06u", arc4random_uniform(1_000_000))
@@ -73,14 +81,14 @@ final class LocalAudioSharing: ObservableObject {
         status = String(localized: "Starting sharing…")
         previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
-        let server = LocalAudioHTTPServer(code: accessCode, page: SharingReceiverPage.html, tlsIdentity: identity) { [weak self] event in
+        let server = LocalAudioHTTPServer(code: accessCode, page: SharingReceiverPage.html, tlsIdentity: identity, allowPlaintext: !encryptionEnabled) { [weak self] event in
             Task { @MainActor in
                 guard let self, self.sessionID == id else { return }
                 if case .bytes(let count) = event { self.transferredBytes += count; return }
                 guard self.isEnabled else { return }
                 switch event {
                 case .ready(let port):
-                    self.address = Self.listenerURL(host: host, port: port, encrypted: true)
+                    self.address = Self.listenerURL(host: host, port: port, encrypted: identity != nil)
                     self.status = String(localized: "Ready for listeners")
                 case .failed:
                     self.stop()
@@ -89,23 +97,25 @@ final class LocalAudioSharing: ObservableObject {
                 }
             }
         }
-        let certificates = LocalAudioHTTPServer(code: "", page: "", certificateDownload: identity.rootCertificate) { [weak self] event in
-            Task { @MainActor in
-                guard let self, self.sessionID == id else { return }
-                if case .bytes(let count) = event { self.transferredBytes += count; return }
-                guard self.isEnabled else { return }
-                switch event {
-                case .ready(let port):
-                    self.certificateAddress = Self.listenerURL(host: host, port: port)?.appendingPathComponent("certificate.cer")
-                case .failed:
-                    self.stop()
-                    self.status = String(localized: "Could not start sharing. Check Local Network access in iOS Settings.")
-                case .bytes: break
+        if let identity {
+            let certificates = LocalAudioHTTPServer(code: "", page: "", certificateDownload: identity.rootCertificate) { [weak self] event in
+                Task { @MainActor in
+                    guard let self, self.sessionID == id else { return }
+                    if case .bytes(let count) = event { self.transferredBytes += count; return }
+                    guard self.isEnabled else { return }
+                    switch event {
+                    case .ready(let port):
+                        self.certificateAddress = Self.listenerURL(host: host, port: port)?.appendingPathComponent("certificate.cer")
+                    case .failed:
+                        self.stop()
+                        self.status = String(localized: "Could not start sharing. Check Local Network access in iOS Settings.")
+                    case .bytes: break
+                    }
                 }
             }
+            certificateServer = certificates
+            certificates.start()
         }
-        certificateServer = certificates
-        certificates.start()
         self.server = server
         server.start()
         update(playback: playbackStore.playback)
@@ -201,6 +211,7 @@ struct SharedAudioTrack: Sendable {
     let mimeType: String
     let size: Int64
     var temporaryAudio: SharedTemporaryAudio? = nil
+    var compact = false
 
     static func validatedURL(path: String, documents: URL) -> URL? {
         let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
@@ -219,14 +230,14 @@ struct SharedAudioTrack: Sendable {
         guard (try? await asset.load(.hasProtectedContent)) == false,
               (try? await asset.load(.isPlayable)) == true else { return nil }
         let copy: SharedTemporaryAudio?
-        if compact || item.isVideo {
+        if item.isVideo {
             guard let output = try? await SharingAudioPreparation.makeAudioCopy(from: source, compact: compact) else { return nil }
             copy = SharedTemporaryAudio(url: output)
         } else { copy = nil }
         let url = copy?.url ?? source
         guard let mime = types[url.pathExtension.lowercased()],
               let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else { return nil }
-        return SharedAudioTrack(id: UUID().uuidString, url: url, mimeType: mime, size: Int64(size), temporaryAudio: copy)
+        return SharedAudioTrack(id: UUID().uuidString, url: url, mimeType: mime, size: Int64(size), temporaryAudio: copy, compact: compact)
     }
 
 }
@@ -238,15 +249,19 @@ struct SharedAudioState: Codable, Sendable {
     var position: Double = 0
     var playing: Bool = false
     var message: String = ""
+    var epoch = 0
+    var version = 0
+    var heldSeconds: Double = 0
 }
 
-/// Serial-queue ownership covers the listener, snapshots, connections and file handles.
+/// Serial-queue ownership covers the listener, snapshots and connections.
 /// No path supplied by an HTTP client is ever interpreted as a filesystem path.
 final class LocalAudioHTTPServer: @unchecked Sendable {
     enum Event: Sendable { case ready(UInt16), failed, bytes(Int64) }
     private let queue = DispatchQueue(label: "medio.local-audio-server", qos: .utility)
     private let restrictToWiFi: Bool
     private let tlsIdentity: SharingTLSIdentity?
+    private let allowPlaintext: Bool
     private let certificateDownload: Data?
     private let code: String
     private let token = UUID().uuidString + UUID().uuidString
@@ -260,18 +275,22 @@ final class LocalAudioHTTPServer: @unchecked Sendable {
     private var failedJoins: [Date] = []
     private var pendingBytes: Int64 = 0
     private var lastUsageReport = Date()
+    private var epoch = 0
+    private var version = 0
+    private var waitingStates: [UUID: Double] = [:]
+    private let encodingQueue = DispatchQueue(label: "medio.live-audio-encoding", qos: .userInitiated)
+    private let encoder = LiveAudioEncoder()
+    private var pendingEncodes = 0
 
     private final class Peer {
         let connection: NWConnection
         var request = Data()
-        var file: FileHandle?
-        var remaining: Int64 = 0
         var timeout: DispatchWorkItem?
         init(_ connection: NWConnection) { self.connection = connection }
-        deinit { try? file?.close() }
     }
 
-    init(code: String, page: String, restrictToWiFi: Bool = true, tlsIdentity: SharingTLSIdentity? = nil, certificateDownload: Data? = nil, event: @escaping @Sendable (Event) -> Void) {
+    init(code: String, page: String, restrictToWiFi: Bool = true, tlsIdentity: SharingTLSIdentity? = nil, certificateDownload: Data? = nil, allowPlaintext: Bool = false, event: @escaping @Sendable (Event) -> Void) {
+        self.allowPlaintext = allowPlaintext
         self.tlsIdentity = tlsIdentity
         self.certificateDownload = certificateDownload
         self.code = code
@@ -283,9 +302,8 @@ final class LocalAudioHTTPServer: @unchecked Sendable {
     func start() {
         queue.async { [self] in
             do {
-                // Production audio never falls back to plaintext. The sole HTTP endpoint
-                // exposes a public certificate, with no code, token, metadata or audio.
-                guard !restrictToWiFi || tlsIdentity != nil || certificateDownload != nil else {
+                // Plain HTTP must be explicitly selected; TLS failures never downgrade a session.
+                guard !restrictToWiFi || tlsIdentity != nil || certificateDownload != nil || allowPlaintext else {
                     event(.failed); return
                 }
                 let parameters = try tlsIdentity.map { NWParameters(tls: try $0.options(), tcp: NWProtocolTCP.Options()) } ?? NWParameters.tcp
@@ -319,12 +337,15 @@ final class LocalAudioHTTPServer: @unchecked Sendable {
 
     func update(track: SharedAudioTrack?, state: SharedAudioState) {
         queue.async { [self] in
-            if self.track?.id != track?.id {
-                for id in Array(connections.keys) where connections[id]?.file != nil { close(id) }
+            let predicted = self.state.position + (self.state.playing ? max(0, ProcessInfo.processInfo.systemUptime - self.stateUpdatedAt) : 0)
+            if self.track?.id != track?.id || self.state.playing != state.playing || abs(predicted - state.position) > 0.35 {
+                epoch &+= 1
             }
+            version &+= 1
             self.track = track
             self.state = state
             self.stateUpdatedAt = ProcessInfo.processInfo.systemUptime
+            for id in Array(waitingStates.keys) { replyState(id) }
         }
     }
 
@@ -333,6 +354,9 @@ final class LocalAudioHTTPServer: @unchecked Sendable {
         listener = nil
         for id in Array(connections.keys) { close(id) }
         track = nil
+        epoch &+= 1
+        waitingStates.removeAll()
+        encodingQueue.async { [encoder] in encoder.reset() }
         if pendingBytes > 0 { event(.bytes(pendingBytes)); pendingBytes = 0 }
     }
 
@@ -402,39 +426,51 @@ final class LocalAudioHTTPServer: @unchecked Sendable {
         guard supplied == token else { reply(id, status: "403 Forbidden"); return }
         guard request.method != "POST" else { reply(id, status: "405 Method Not Allowed"); return }
         if url.path == "/state" {
-            var current = state
-            if current.playing { current.position += max(0, ProcessInfo.processInfo.systemUptime - stateUpdatedAt) }
-            reply(id, type: "application/json", body: (try? JSONEncoder().encode(current)) ?? Data(), head: request.method == "HEAD")
-        } else if let track, url.path == "/audio/" + track.id {
-            stream(id, track: track, rangeHeader: request.headers["range"], head: request.method == "HEAD")
+            if request.method == "GET", url.queryItems?.first(where: { $0.name == "after" })?.value == String(version) {
+                waitingStates[id] = ProcessInfo.processInfo.systemUptime
+                queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    if self?.waitingStates[id] != nil { self?.replyState(id) }
+                }
+            } else { replyState(id, head: request.method == "HEAD") }
+        } else if let track, url.path == "/live/" + track.id {
+            guard request.method == "GET", request.headers["range"] == nil,
+                  let raw = url.queryItems?.first(where: { $0.name == "at" })?.value, let start = Double(raw),
+                  url.queryItems?.first(where: { $0.name == "epoch" })?.value == String(epoch),
+                  LiveAudioWindow.allows(start: start, position: currentPosition, playing: state.playing) else {
+                reply(id, status: "409 Conflict"); return
+            }
+            guard pendingEncodes < 8 else { reply(id, status: "503 Service Unavailable"); return }
+            let requestedEpoch = epoch
+            pendingEncodes += 1
+            encodingQueue.async { [self] in
+                let data = try? encoder.chunk(track: track, start: start)
+                queue.async { [self] in
+                    pendingEncodes -= 1
+                    guard connections[id] != nil else { return }
+                    guard requestedEpoch == epoch, self.track?.id == track.id,
+                          LiveAudioWindow.allows(start: start, position: currentPosition, playing: state.playing) else {
+                        reply(id, status: "409 Conflict"); return
+                    }
+                    guard let data else { reply(id, status: "422 Unprocessable Content"); return }
+                    reply(id, type: "audio/wav", body: data)
+                }
+            }
         } else { reply(id, status: "404 Not Found") }
     }
 
-    private func stream(_ id: UUID, track: SharedAudioTrack, rangeHeader: String?, head: Bool) {
-        guard let range = AudioByteRange.parse(rangeHeader, size: track.size) else {
-            reply(id, status: "416 Range Not Satisfiable", extra: "Content-Range: bytes */\(track.size)\r\n"); return
-        }
-        guard let peer = connections[id], let file = try? FileHandle(forReadingFrom: track.url),
-              (try? file.seek(toOffset: UInt64(range.start))) != nil else { reply(id, status: "404 Not Found"); return }
-        peer.file = file
-        peer.remaining = range.length
-        peer.timeout?.cancel()
-        let timeout = DispatchWorkItem { [weak self] in self?.close(id) }
-        peer.timeout = timeout
-        queue.asyncAfter(deadline: .now() + 3600, execute: timeout)
-        let partial = rangeHeader != nil
-        let extra = "Accept-Ranges: bytes\r\n" + (partial ? "Content-Range: bytes \(range.start)-\(range.end)/\(track.size)\r\n" : "")
-        let header = header(status: partial ? "206 Partial Content" : "200 OK", type: track.mimeType, length: range.length, extra: extra)
-        send(id, data: Data(header.utf8)) { [weak self] in
-            if head { self?.close(id) } else { self?.sendChunk(id) }
-        }
+    private var currentPosition: Double {
+        state.position + (state.playing ? max(0, ProcessInfo.processInfo.systemUptime - stateUpdatedAt) : 0)
     }
 
-    private func sendChunk(_ id: UUID) {
-        guard let peer = connections[id], peer.remaining > 0 else { close(id); return }
-        guard let data = try? peer.file?.read(upToCount: Int(min(65536, peer.remaining))), !data.isEmpty else { close(id); return }
-        peer.remaining -= Int64(data.count)
-        send(id, data: data) { [weak self] in self?.sendChunk(id) }
+    private func replyState(_ id: UUID, head: Bool = false) {
+        var current = state
+        current.position = currentPosition
+        current.epoch = epoch
+        current.version = version
+        if let began = waitingStates.removeValue(forKey: id) {
+            current.heldSeconds = max(0, ProcessInfo.processInfo.systemUptime - began)
+        }
+        reply(id, type: "application/json", body: (try? JSONEncoder().encode(current)) ?? Data(), head: head)
     }
 
     private func reply(_ id: UUID, status: String = "200 OK", type: String = "text/plain", body: Data = Data(), head: Bool = false, extra: String = "") {
@@ -463,10 +499,9 @@ final class LocalAudioHTTPServer: @unchecked Sendable {
 
     private func close(_ id: UUID) {
         guard let peer = connections.removeValue(forKey: id) else { return }
+        waitingStates.removeValue(forKey: id)
         peer.timeout?.cancel()
         peer.connection.cancel()
-        try? peer.file?.close()
-        peer.file = nil
     }
 }
 
@@ -523,18 +558,28 @@ struct AudioSharingSettingsSection: View {
         Section("Share Audio") {
             Toggle("Share with Other Headphones or Speakers", isOn: Binding(get: { sharing.isEnabled }, set: { $0 ? sharing.start() : sharing.stop() }))
                 .accessibilityIdentifier("settings_audio_sharing")
+            Toggle("Encrypt Connection (HTTPS)", isOn: $sharing.encryptionEnabled)
+                .accessibilityIdentifier("sharing_encryption_enabled")
+            if !sharing.encryptionEnabled {
+                Text("HTTP needs no certificate setup. Audio and the access code are unencrypted; use a trusted Wi-Fi network.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Toggle("Reduce Audio Bandwidth", isOn: $sharing.reduceBandwidth)
                 .accessibilityIdentifier("settings_sharing_compression")
-            Text("Creates a temporary 96 kbps AAC copy. Videos share only their audio. Preparing a copy may take time; original files are unchanged.")
+            Text("Uses lower-resolution mono audio for the live stream. Videos share only their audio; original files are unchanged.")
                 .font(.caption).foregroundStyle(.secondary)
             if sharing.isPreparingAudio { ProgressView("Preparing audio for sharing…") }
             Text("Open the address below in Safari on another device on the same Wi-Fi, enter the code, and tap Listen. Connect that device to your headphones or speaker.")
                 .font(.caption).foregroundStyle(.secondary)
-            Button("Set Up Encryption") { router.present(.sharingEncryptionSetup) }
-                .accessibilityIdentifier("sharing_encryption_setup")
+            if sharing.encryptionEnabled {
+                Button("Set Up Encryption") { router.present(.sharingEncryptionSetup) }
+                    .accessibilityIdentifier("sharing_encryption_setup")
+            }
             if let address = sharing.address {
-                Text("Set up certificate trust on the listening device before scanning the join QR code. If Safari says the connection is not private, return to Set Up Encryption; do not bypass the warning.")
+                if sharing.encryptionEnabled {
+                    Text("Set up certificate trust on the listening device before scanning the join QR code. If Safari says the connection is not private, return to Set Up Encryption; do not bypass the warning.")
                     .font(.caption).foregroundStyle(.secondary)
+                }
                 Text(address.absoluteString).textSelection(.enabled)
                     .accessibilityIdentifier("sharing_address")
                 Text("Access code: \(sharing.accessCode)").monospacedDigit()
@@ -542,15 +587,20 @@ struct AudioSharingSettingsSection: View {
                 if let joinAddress = sharing.joinAddress {
                     SharingQRCode(url: joinAddress)
                         .accessibilityIdentifier("sharing_join_qr")
-                    Text("Scan to open the encrypted player and fill in the access code. Then tap Listen.")
+                    Text("Scan to open the player and fill in the access code. Then tap Listen.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Button("Copy Join Link") { UIPasteboard.general.string = joinAddress.absoluteString }
+                    Button("Copy Join Link") {
+                        UIPasteboard.general.setItems(
+                            [[UTType.plainText.identifier: joinAddress.absoluteString]],
+                            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)]
+                        )
+                    }
                 }
             }
             Text("Local data this session: \(ByteCountFormatter.string(fromByteCount: sharing.transferredBytes, countStyle: .file))")
                 .font(.caption).foregroundStyle(.secondary)
             Text(sharing.status).font(.caption).foregroundStyle(.secondary)
-            Text("Keep Medio open while sharing. Leaving the app stops the session. Audio and access codes use encrypted HTTPS. Each receiving device needs the one-time certificate setup. Playback timing depends on Wi-Fi and the receiving browser.")
+            Text("Keep Medio open while sharing. Leaving the app stops the session. HTTPS requires certificate setup on each receiving device. Playback timing depends on Wi-Fi and the receiving browser.")
                 .font(.caption).foregroundStyle(.secondary)
             Text("Share only audio you have permission to share. Protected audio and other apps’ sound are not supported. No internet connection is required.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -603,5 +653,76 @@ struct SharingEncryptionSetup: View {
         }
         .navigationTitle("Encrypted Sharing")
         .accessibilityIdentifier("sharing_encryption_page")
+    }
+}
+
+/// The five-second window is recovery history, not a five-second playback delay.
+/// A small lookahead lets browsers schedule audio before its intended output time.
+enum LiveAudioWindow {
+    static let chunkDuration = 0.5
+    static func allows(start: Double, position: Double, playing: Bool) -> Bool {
+        playing && start.isFinite && position.isFinite && start >= 0
+            && abs(start * 2 - (start * 2).rounded()) < 0.001
+            && start >= max(0, position - 5) && start <= position + 0.75
+    }
+}
+
+/// Owned exclusively by the server's encoding queue. Never exports a whole file.
+private final class LiveAudioEncoder: @unchecked Sendable {
+    private var trackID: String?
+    private var file: AVAudioFile?
+    private var cache: [Double: Data] = [:]
+    func reset() { trackID = nil; file = nil; cache.removeAll() }
+
+    func chunk(track: SharedAudioTrack, start: Double) throws -> Data {
+        if trackID != track.id {
+            reset()
+            file = try AVAudioFile(forReading: track.url, commonFormat: .pcmFormatFloat32, interleaved: false)
+            trackID = track.id
+        }
+        if let cached = cache[start] { return cached }
+        guard let file else { throw URLError(.cannotDecodeContentData) }
+        let format = file.processingFormat
+        let rate = format.sampleRate
+        guard rate > 0, rate <= 384_000, format.channelCount > 0, format.channelCount <= 32 else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        file.framePosition = AVAudioFramePosition(start * rate)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate * LiveAudioWindow.chunkDuration)) else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        try file.read(into: buffer)
+        guard let samples = buffer.floatChannelData, buffer.frameLength > 0 else { throw URLError(.zeroByteResource) }
+        let outputRate = min(rate, track.compact ? 16_000 : 48_000)
+        let channels = track.compact ? 1 : min(2, Int(format.channelCount))
+        let count = Int(Double(buffer.frameLength) * outputRate / rate)
+        var result = Data(capacity: 44 + count * channels * 2)
+        func ascii(_ value: String) { result.append(contentsOf: value.utf8) }
+        func word(_ value: UInt16) { var v = value.littleEndian; withUnsafeBytes(of: &v) { result.append(contentsOf: $0) } }
+        func dword(_ value: UInt32) { var v = value.littleEndian; withUnsafeBytes(of: &v) { result.append(contentsOf: $0) } }
+        let bytes = UInt32(count * channels * 2)
+        ascii("RIFF"); dword(bytes + 36); ascii("WAVEfmt "); dword(16); word(1); word(UInt16(channels))
+        dword(UInt32(outputRate)); dword(UInt32(outputRate) * UInt32(channels * 2)); word(UInt16(channels * 2)); word(16)
+        ascii("data"); dword(bytes)
+        for frame in 0..<count {
+            let lower = Int(Double(frame) * rate / outputRate)
+            let upper = min(Int(buffer.frameLength), max(lower + 1, Int(Double(frame + 1) * rate / outputRate)))
+            for channel in 0..<channels {
+                var value: Float = 0
+                for source in lower..<upper {
+                    if track.compact {
+                        for c in 0..<Int(format.channelCount) { value += samples[c][source] / Float(format.channelCount) }
+                    } else { value += samples[channel][source] }
+                }
+                value /= Float(upper - lower)
+                let finite = value.isFinite ? min(1, max(-1, value)) : 0
+                word(UInt16(bitPattern: Int16(finite * 32767)))
+            }
+        }
+        // The cache is bounded even if an authorized client repeatedly requests old chunks.
+        cache = cache.filter { abs($0.key - start) <= 5 }
+        if cache.count >= 12 { cache.removeAll() }
+        cache[start] = result
+        return result
     }
 }

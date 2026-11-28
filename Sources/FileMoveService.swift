@@ -11,6 +11,10 @@ struct FileMoveService: @unchecked Sendable {
     }
 
     func canMove(_ path: String, toFolder destinationPath: String) -> Bool {
+        if destinationPath.hasPrefix("medio://playlist/") {
+            let url = URL(fileURLWithPath: path)
+            return FileManager.default.fileExists(atPath: path) && (FileMetadataReader.audioExtensions.contains(url.pathExtension.lowercased()) || StemsFile.isCandidate(url))
+        }
         guard !MedioShadowFolder.isFavorites(path) else { return false }
         let sourceURL = URL(fileURLWithPath: path).standardizedFileURL
         let destinationFolderURL = URL(fileURLWithPath: destinationPath, isDirectory: true).standardizedFileURL
@@ -37,6 +41,17 @@ struct FileMoveService: @unchecked Sendable {
     }
 
     func moveBatch(paths: [String], toFolder destinationPath: String) async throws -> FileOperationBatchResult {
+        if destinationPath.hasPrefix("medio://playlist/") {
+            guard await MainActor.run(body: { CollectionStore.shared.playlist(destinationPath) != nil }) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let valid = paths.filter { canMove($0, toFolder: destinationPath) }
+            await MainActor.run { CollectionStore.shared.add(paths: valid, to: destinationPath) }
+            var result = FileOperationBatchResult()
+            result.completed = valid.map { URL(fileURLWithPath: $0) }
+            result.failures = paths.filter { !valid.contains($0) }.map { FileOperationFailure(source: URL(fileURLWithPath: $0), message: "Only songs can be added to a playlist.") }
+            return result
+        }
         let destinationFolderURL = try validDestinationFolderURL(for: destinationPath)
 
         var result = FileOperationBatchResult()
@@ -47,10 +62,19 @@ struct FileMoveService: @unchecked Sendable {
                 continue
             }
             do {
+                if FileMetadataReader.audioExtensions.contains(sourceURL.pathExtension.lowercased()) {
+                    await MainActor.run { CollectionStore.shared.add(paths: [sourceURL.path], to: destinationPath) }
+                    result.completed.append(sourceURL)
+                    continue
+                }
                 let destinationURL = try await AppFileMutationCoordinator.shared.moveItem(
                     at: sourceURL,
                     toUniqueDestinationIn: destinationFolderURL
                 )
+                await MainActor.run {
+                    MusicCategorizationStore.shared.transfer(from: sourceURL.path, to: destinationURL.path, copying: false)
+                    CollectionStore.shared.relocate(from: sourceURL.path, to: destinationURL.path)
+                }
                 result.completed.append(destinationURL)
             } catch {
                 result.failures.append(FileOperationFailure(source: sourceURL, message: error.localizedDescription))
@@ -83,6 +107,7 @@ struct FileMoveService: @unchecked Sendable {
                     at: sourceURL,
                     toUniqueDestinationIn: destinationFolderURL
                 )
+                await MainActor.run { MusicCategorizationStore.shared.transfer(from: sourceURL.path, to: destinationURL.path, copying: true) }
                 result.completed.append(destinationURL)
             } catch {
                 result.failures.append(FileOperationFailure(source: sourceURL, message: error.localizedDescription))

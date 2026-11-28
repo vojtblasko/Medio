@@ -81,7 +81,7 @@ enum MedioDesktopPositionStore {
         do {
             return try JSONDecoder().decode([String: [String: StoredPoint]].self, from: data)
         } catch {
-            AppLog.persistence.error("Desktop positions were corrupt and have been reset: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Desktop positions were corrupt and have been reset: \(error.localizedDescription, privacy: .private)")
             defaults.removeObject(forKey: defaultsKey)
             return [:]
         }
@@ -94,7 +94,7 @@ enum MedioDesktopPositionStore {
         do {
             defaults.set(try JSONEncoder().encode(values), forKey: defaultsKey)
         } catch {
-            AppLog.persistence.error("Desktop positions could not be encoded: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Desktop positions could not be encoded: \(error.localizedDescription, privacy: .private)")
             return
         }
         if !defaults.synchronize() {

@@ -1,0 +1,4 @@
+MEDIO_BUNDLE_ID = com.medio.app
+MEDIO_APP_GROUP_ID = group.$(MEDIO_BUNDLE_ID)
+MEDIO_SUPPORT_HOST_AND_PATH =
+#include? "Local.xcconfig"

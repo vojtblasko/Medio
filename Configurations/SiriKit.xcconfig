@@ -1,0 +1,4 @@
+// Optional: requires an Apple Developer Program team with Siri capability.
+// The default Medio scheme remains compatible with a Personal Team.
+CODE_SIGN_ENTITLEMENTS = Resources/Medio-Siri.entitlements
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) MEDIO_SIRIKIT

@@ -61,6 +61,7 @@ extension DefaultMediaLibraryRepository {
                 guard standardizedPath.hasPrefix(docsPath + "/") else { return false }
 
                 let relativePath = String(standardizedPath.dropFirst(docsPath.count)).lowercased()
+                if relativePath == "/server downloads" || relativePath.hasPrefix("/server downloads/") { return false }
                 if relativePath == "/lyrics" || relativePath.hasPrefix("/lyrics/") { return false }
                 if relativePath == "/users" || relativePath.hasPrefix("/users/") { return false }
                 if relativePath == "/add music files here.txt" { return false }
@@ -69,7 +70,7 @@ extension DefaultMediaLibraryRepository {
                 return !standardizedPath.isEmpty
             }
         } catch {
-            AppLog.library.error("Library cache could not be loaded: \(error.localizedDescription, privacy: .public)")
+            AppLog.library.error("Library cache could not be loaded: \(error.localizedDescription, privacy: .private)")
             quarantineCorruptCache()
             return nil
         }
@@ -91,6 +92,7 @@ extension DefaultMediaLibraryRepository {
         let interval = AppPerformance.signposter.beginInterval("LibraryRefresh")
         defer { AppPerformance.signposter.endInterval("LibraryRefresh", interval) }
         let scanKey = try documentsURL().resolvingSymlinksInPath().standardizedFileURL.path
+            + "|" + cacheFileURL().standardizedFileURL.path
         return try await Self.scanCoordinator.run(key: scanKey) {
             try await Task.detached(priority: .utility) {
                 let cachedState = self.loadCacheState()
@@ -130,27 +132,31 @@ private extension DefaultMediaLibraryRepository {
         let docsURL = try documentsURL().standardizedFileURL
         let keys = FileMetadataReader.resourceKeys
 
-        let cachedRecordsByPath = Dictionary(uniqueKeysWithValues: cachedRecords.map { ($0.fileInfo.id, $0) })
+        let cachedRecordsByPath = Dictionary(
+            cachedRecords.map { ($0.fileInfo.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
 
         let enumeration = try documentURLsRecursively(under: docsURL)
         let documentURLs = enumeration.urls
         for issue in enumeration.issues {
-            AppLog.library.warning("Skipped unreadable library folder: \(issue.path, privacy: .private(mask: .hash)); \(issue.message, privacy: .public)")
+            AppLog.library.warning("Skipped unreadable library folder: \(issue.path, privacy: .private(mask: .hash)); \(issue.message, privacy: .private)")
         }
+        guard enumeration.issues.isEmpty else { throw LibraryScanError.unreadableItems }
         var results: [FileInfo] = []
         results.reserveCapacity(documentURLs.count)
         await reportScanProgress(completed: 0, total: documentURLs.count, to: progress)
         let reportStride = max(1, documentURLs.count / 24)
 
         let maxConcurrentMetadataReads = 4
-        await withTaskGroup(of: FileInfo?.self) { group in
+        try await withThrowingTaskGroup(of: FileInfo?.self) { group in
             var nextIndex = 0
             let initialCount = min(maxConcurrentMetadataReads, documentURLs.count)
             for _ in 0..<initialCount {
                 let url = documentURLs[nextIndex]
                 nextIndex += 1
                 group.addTask {
-                    await self.scannedFileInfo(
+                    try await self.scannedFileInfo(
                         for: url,
                         documentsURL: docsURL,
                         resourceKeys: keys,
@@ -160,7 +166,7 @@ private extension DefaultMediaLibraryRepository {
             }
 
             var completed = 0
-            while let info = await group.next() {
+            while let info = try await group.next() {
                 if let info { results.append(info) }
                 completed += 1
                 if completed == documentURLs.count || completed % reportStride == 0 {
@@ -171,7 +177,7 @@ private extension DefaultMediaLibraryRepository {
                     let url = documentURLs[nextIndex]
                     nextIndex += 1
                     group.addTask {
-                        await self.scannedFileInfo(
+                        try await self.scannedFileInfo(
                             for: url,
                             documentsURL: docsURL,
                             resourceKeys: keys,
@@ -195,8 +201,9 @@ private extension DefaultMediaLibraryRepository {
         documentsURL docsURL: URL,
         resourceKeys keys: Set<URLResourceKey>,
         cachedRecordsByPath: [String: CachedFileRecord]
-    ) async -> FileInfo? {
+    ) async throws -> FileInfo? {
         let url = rawURL.standardizedFileURL
+        if url.path.hasPrefix(docsURL.appendingPathComponent("Server Downloads").path + "/") || url == docsURL.appendingPathComponent("Server Downloads") { return nil }
         if url.lastPathComponent == ".DS_Store" { return nil }
         if url.pathExtension.lowercased() == "json", url.lastPathComponent.hasPrefix("medio-library-cache") {
             return nil
@@ -221,7 +228,14 @@ private extension DefaultMediaLibraryRepository {
             return nil
         }
 
-        let rv = try? url.resourceValues(forKeys: keys)
+        let rv: URLResourceValues?
+        do {
+            rv = try url.resourceValues(forKeys: keys)
+        } catch {
+            // A file removed after enumeration is a normal concurrent edit.
+            if isMissingFileError(error) { return nil }
+            throw error
+        }
         let isDir = rv?.isDirectory ?? false
 
         if isDir {
@@ -266,10 +280,7 @@ private extension DefaultMediaLibraryRepository {
     }
 
     func documentURLsRecursively(under rootURL: URL) throws -> (urls: [URL], issues: [LibraryScanIssue]) {
-        let enumerationKeys: Set<URLResourceKey> = [
-            .isDirectoryKey,
-            .isPackageKey
-        ]
+        let enumerationKeys = FileMetadataReader.resourceKeys.union([.isPackageKey, .isSymbolicLinkKey])
         var urls: [URL] = []
         var issues: [LibraryScanIssue] = []
         try appendDocumentURLs(in: rootURL, to: &urls, issues: &issues, prefetching: enumerationKeys)
@@ -288,17 +299,31 @@ private extension DefaultMediaLibraryRepository {
             options: [.skipsHiddenFiles]
         )
 
+        let isDocumentsRoot = directoryURL.standardizedFileURL == (try documentsURL()).standardizedFileURL
         for child in children {
+            let values = try? child.resourceValues(forKeys: keys)
+            // Never follow a directory link back into the tree or outside Documents.
+            guard values?.isSymbolicLink != true else { continue }
+            if isDocumentsRoot {
+                let name = child.lastPathComponent.lowercased()
+                if name == "lyrics" || name == "users" || name == "server downloads" { continue }
+            }
             urls.append(child)
 
-            let values = try? child.resourceValues(forKeys: keys)
             guard values?.isDirectory == true, values?.isPackage != true else { continue }
             do {
                 try appendDocumentURLs(in: child, to: &urls, issues: &issues, prefetching: keys)
             } catch {
+                if isMissingFileError(error) { continue }
                 issues.append(LibraryScanIssue(path: child.path, message: error.localizedDescription))
             }
         }
+    }
+
+    func isMissingFileError(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSCocoaErrorDomain
+            && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code)
     }
 
     func fileInfo(forMediaURL url: URL, resourceValues: URLResourceValues? = nil) async -> FileInfo {
@@ -395,6 +420,8 @@ private extension DefaultMediaLibraryRepository {
     func cacheFingerprint(_ records: [CachedFileRecord]) -> UInt64 {
         var value: UInt64 = 14_695_981_039_346_656_037
         func combine(_ text: String) {
+            value ^= UInt64(text.utf8.count)
+            value &*= 1_099_511_628_211
             for byte in text.utf8 {
                 value ^= UInt64(byte)
                 value &*= 1_099_511_628_211
@@ -402,11 +429,35 @@ private extension DefaultMediaLibraryRepository {
         }
         for record in records.sorted(by: { $0.fileInfo.id < $1.fileInfo.id }) {
             combine(record.fileInfo.id)
+            combine(record.fileInfo.isDirectory ? "directory" : "file")
             combine(String(record.modificationTime))
             combine(String(record.fileSize))
             combine(record.fileInfo.displayName)
             combine(record.fileInfo.author ?? "")
             combine(record.fileInfo.album ?? "")
+            // Metadata migrations can change a record without changing the file's
+            // size or modification time. Persist those upgrades once as well.
+            combine(String(record.fileInfo.musicMetadataVersion ?? -1))
+            combine(String(record.fileInfo.durationMs ?? -1))
+            combine(record.fileInfo.genre ?? "")
+            combine(record.fileInfo.year ?? "")
+            combine(record.fileInfo.albumArtist ?? "")
+            combine(record.fileInfo.composer ?? "")
+            combine(record.fileInfo.trackNumber ?? "")
+            combine(record.fileInfo.discNumber ?? "")
+            combine(String(record.fileInfo.contentCreationDate?.timeIntervalSince1970 ?? -1))
+            combine(String(record.fileInfo.fileCreationDate?.timeIntervalSince1970 ?? -1))
+            combine(record.fileInfo.typeIdentifier ?? "")
+            combine(record.fileInfo.localizedTypeDescription ?? "")
+            let details = record.fileInfo.musicDetails ?? [:]
+            combine(String(details.count))
+            for (key, value) in details.sorted(by: { $0.key < $1.key }) {
+                combine(key)
+                combine(value)
+            }
+            let embeddedFields = record.fileInfo.embeddedMetadataFields ?? []
+            combine(String(embeddedFields.count))
+            for field in embeddedFields.sorted() { combine(field) }
         }
         return value
     }
@@ -417,7 +468,7 @@ private extension DefaultMediaLibraryRepository {
         do {
             try fileManager.moveItem(at: url, to: quarantine)
         } catch {
-            AppLog.library.error("Corrupt cache could not be quarantined: \(error.localizedDescription, privacy: .public)")
+            AppLog.library.error("Corrupt cache could not be quarantined: \(error.localizedDescription, privacy: .private)")
         }
     }
 }
@@ -461,16 +512,38 @@ private struct LibraryScanIssue: Sendable {
 }
 
 private actor MediaLibraryScanCoordinator {
-    private var inFlight: [String: Task<[FileInfo], Error>] = [:]
+    private typealias ScanOperation = @Sendable () async throws -> [FileInfo]
+    private var inFlight: [String: (id: UUID, task: Task<[FileInfo], Error>)] = [:]
+    private var pending: [String: ScanOperation] = [:]
 
     func run(
         key: String,
         _ operation: @escaping @Sendable () async throws -> [FileInfo]
     ) async throws -> [FileInfo] {
-        if let task = inFlight[key] { return try await task.value }
-        let task = Task { try await operation() }
-        inFlight[key] = task
-        defer { inFlight[key] = nil }
+        if let active = inFlight[key] {
+            // A new explicit refresh may follow a file import after enumeration
+            // started. Merge such requests into one fresh pass, not the old result.
+            pending[key] = operation
+            return try await active.task.value
+        }
+        let id = UUID()
+        let task = Task { try await perform(key: key, id: id, operation: operation) }
+        inFlight[key] = (id, task)
         return try await task.value
+    }
+
+    private func perform(key: String, id: UUID, operation: @escaping ScanOperation) async throws -> [FileInfo] {
+        var nextOperation = operation
+        while true {
+            let result: Result<[FileInfo], Error>
+            do { result = .success(try await nextOperation()) }
+            catch { result = .failure(error) }
+            if let followUp = pending.removeValue(forKey: key) {
+                nextOperation = followUp
+                continue
+            }
+            if inFlight[key]?.id == id { inFlight[key] = nil }
+            return try result.get()
+        }
     }
 }

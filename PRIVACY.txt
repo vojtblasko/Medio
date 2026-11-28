@@ -1,0 +1,29 @@
+Medio Privacy Policy
+
+November 28, 2026
+
+On your device
+
+Medio plays media you select and works with a local library without a Medio account. Library metadata, preferences, favorites, queues, listening history when enabled, analysis results, lyrics, downloads, and caches are stored by the app on your device. External media server credentials are stored in the device Keychain. Apple manages device backups and system features according to your settings. Subtitle synchronization uses on-device speech recognition. Siri is governed by your Apple and Siri settings.
+
+Optional network features
+
+In Settings → Privacy & Internet, Internet Access starts off. When you enable it, the features you use can contact these services directly. Service operators receive the request and your connection information, such as your IP address. Their own privacy policies apply.
+
+• MusicBrainz and Wikimedia receive relevant artist, track, album, recording identifier, or movie search information to find metadata or artwork. Medio downloads artist images only when Wikimedia identifies them as public domain or CC0. These lookups use metadata and do not upload your media files.
+• LRCLIB receives your search text or track title, artist, album, and duration to find lyrics. Automatic lyric matching is optional and starts off.
+• SubDL opens when you choose to visit it. The site receives any searches you enter, such as a movie title or language. The embedded browser uses temporary website storage. SubDL may use cookies, analytics, and resources from other providers while you visit. Medio does not automatically submit movie details to SubDL.
+• Hugging Face and its download provider receive requests for the vocal separation model if it needs to be downloaded. Vocal separation processes audio on the device.
+• If you connect to a media server, that server receives the requests needed to sign in, browse, stream, or download your media. The server operator controls its logs. Only add servers you trust.
+
+You can start a local audio sharing session. Listeners who have the session code can receive the audio and playback information while you share it. You can enable HTTPS to encrypt the session. HTTP sends the audio and session code without encryption. Stop the session to end access.
+
+The optional Mac library-sharing helper serves the folder you select to devices that can reach it. Local HTTP is unencrypted. Only use it on a trusted private network. If you choose the public HTTPS tunnel, Cloudflare handles the connection and can process the requests and media passing through it. The public tunnel requires an API key. Share the key only with people you intend to give library access.
+
+Diagnostics and support
+
+Medio does not include an advertising or analytics SDK or upload diagnostics automatically. Optional diagnostics are stored in the app until you clear them. Copying a report puts it on the clipboard on this device. Review a report before sharing it. When you use GitHub for support, GitHub receives your account details and whatever you choose to post. A public issue is visible to anyone.
+
+Your controls
+
+You can turn off Internet Access or individual optional lookups in Settings, manage downloads and caches under Storage, and clear diagnostics in the Crash Report & Bugs Manager. In Medio ReCapped settings, you can stop recording listening history and delete the stored history. Remove an external server to remove its saved sign-in credentials from the Keychain. You can delete the app to remove its local app data. Files you exported or saved outside the app, backups, and information previously shared with another service are managed separately. For privacy questions or requests about information you sent to Medio support, use the support channel through which you shared it.

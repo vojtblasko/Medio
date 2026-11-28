@@ -5,6 +5,7 @@ protocol LibraryRepository: Sendable {}
 /// Dependency container for the SwiftUI app.
 @MainActor
 final class AppContainer: ObservableObject {
+    static let shared = AppContainer()
     let libraryStore: LibraryStore
     let playbackStore: PlaybackStore
     let settingsStore: SettingsStore
@@ -25,10 +26,22 @@ final class AppContainer: ObservableObject {
     let photoPickingService: PhotoPickingService
     let documentPickingService: DocumentPickingService
     let nowPlayingService: NowPlayingService
+    // Foreground windows and Siri share one publisher for the system playback UI.
+    lazy var nowPlayingSync = NowPlayingSyncViewModel(playbackStore: playbackStore, nowPlayingService: nowPlayingService)
+    lazy var lrclibAttachments = LRCLIBAttachmentService(repository: lyricsRepository, associations: lyricsFileAssociationRepository)
+    lazy var automaticLyrics = AutomaticLyricsPreparation(service: lrclibAttachments)
+    func updateAutomaticLyrics(active: Bool, songs: [FileInfo]? = nil) {
+        let sources = ExternalSourceStore.shared
+        let allowed = active && OnlineAccessStore.shared.masterEnabled && OnlineAccessStore.shared.automaticLyricsEnabled && !MediaBackgroundPolicy.isRestricted
+        let connections = sources.activeServers.compactMap { try? sources.connection($0.id) }
+        automaticLyrics.update(local: sources.useDeviceLibrary ? (songs ?? libraryStore.librarySongs) : [], connections: connections, enabled: allowed)
+    }
+    lazy var nowPlayingViewModel = NowPlayingViewModel(playbackStore: playbackStore, playbackService: playbackService, lyricsRepository: lyricsRepository, internetLyrics: lrclibAttachments)
     let remoteCommandsService: RemoteCommandsService
     let notificationsService: NotificationsService
     let startupCoordinator: AppStartupCoordinator
     init() {
+        AppRuntime.prepareUITestStateIfNeeded()
         let preferencesRepository = UserDefaultsPreferencesRepository()
         self.preferencesRepository = preferencesRepository
         settingsStore = SettingsStore(preferencesRepository: preferencesRepository)
@@ -44,9 +57,12 @@ final class AppContainer: ObservableObject {
         lyricsRepository = FileLyricsRepository(associationRepository: lyricsFileAssociationRepository)
         visualMetadataOverridesRepository = UserDefaultsVisualMetadataOverridesRepository.shared
         customSongColorsRepository = UserDefaultsCustomSongColorsRepository.shared
+        let deviceLibrary = libraryStore
         playbackService = AppRuntime.isUITesting
+            && !ProcessInfo.processInfo.arguments.contains("-medioUITestStems")
+            && !ProcessInfo.processInfo.arguments.contains("-medioUITestRealPlayback")
             ? InMemoryPlaybackService(store: playbackStore)
-            : AudioPlaybackService()
+            : AudioPlaybackService(deviceSongs: { deviceLibrary.librarySongs })
         playbackStore.connect(playbackService: playbackService)
         audioSharing = LocalAudioSharing(playbackStore: playbackStore)
 
@@ -58,7 +74,7 @@ final class AppContainer: ObservableObject {
 
         photoPickingService = MedioPhotoPickingService(presenter: systemUIPresenter)
         documentPickingService = MedioDocumentPickingService(presenter: systemUIPresenter)
-        nowPlayingService = MedioNowPlayingService()
+        nowPlayingService = MedioNowPlayingService(player: (playbackService as? PlaybackVideoProviding)?.videoPlayer)
         remoteCommandsService = MedioRemoteCommandsService()
         notificationsService = MedioNotificationsService()
         startupCoordinator = AppStartupCoordinator()
@@ -107,6 +123,56 @@ final class AppContainer: ObservableObject {
         }
         maintenanceTask = task
         defer { maintenanceTask = nil }
+        return try await task.value
+    }
+
+    private var reloadTask: Task<String, Error>?
+    func reloadAllData(progress: @escaping @MainActor (String) -> Void) async throws -> String {
+        if let reloadTask { return try await reloadTask.value }
+        let task = Task { @MainActor in
+            let started = Date()
+            let coordinator = MusicAnalysisCoordinator.shared
+            await coordinator.suspend()
+            defer {
+                coordinator.resume()
+                DiagnosticsCenter.shared.recordPerformance("Reload Data", elapsed: Date().timeIntervalSince(started))
+            }
+            coordinator.retryFailures()
+            await ArtistProfileImageLoader.shared.retryFailures()
+            _ = try await refreshLivedInLibrary(progress: progress)
+            let songs = libraryStore.librarySongs.filter { $0.fileType == .music }
+            var failures = 0
+            var albums = Set<String>()
+            var artists = Set<String>()
+            for (index, song) in songs.enumerated() {
+                try Task.checkCancellation()
+                progress(String(localized: "Processing music") + " \(index + 1)/\(songs.count)")
+                do { _ = try await lyricsRepository.loadLyrics(forMediaPath: song.id) } catch { failures += 1 }
+                if OnlineAccessStore.shared.backgroundAnalysisEnabled {
+                    do { _ = try await coordinator.prepare(song) } catch { failures += 1 }
+                }
+                let artist = song.albumArtist ?? song.author ?? ""
+                if let album = MetadataDisplayValue.meaningful(song.album),
+                   OnlineAccessStore.shared.allows(.albumInformation),
+                   albums.insert(artist + "|" + album).inserted,
+                   AlbumInformationStore.shared.load(album: album, artist: artist) == nil {
+                    do {
+                        let choices = try await AlbumInformationLookup().search(album: album, artist: artist)
+                        if choices.count == 1 {
+                            let info = try await AlbumInformationLookup().details(id: choices[0].id)
+                            try AlbumInformationStore.shared.save(info, album: album, artist: artist)
+                        }
+                    } catch { failures += 1 }
+                }
+                if OnlineAccessStore.shared.allows(.artistLookup), artists.insert(artist).inserted {
+                    _ = await ArtistProfileImageLoader.shared.image(for: artist, canFetchOnline: true)
+                }
+                await Task.yield()
+            }
+            return String(localized: "Reload complete") + " · \(songs.count) " + String(localized: "songs processed") + " · \(failures) " + String(localized: "operations failed")
+        }
+        reloadTask = task
+        defer { reloadTask = nil }
         return try await task.value
     }
 

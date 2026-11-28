@@ -1,4 +1,8 @@
 import XCTest
+@preconcurrency import VLCKit
+import MediaPlayer
+import Combine
+import Intents
 import UIKit
 import SwiftUI
 import AVFoundation
@@ -132,6 +136,103 @@ private func makeTestImage() -> UIImage {
     UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { context in
         UIColor.systemRed.setFill()
         context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    }
+}
+
+@MainActor
+private final class ControlledArtworkLoader {
+    private(set) var requests: [String] = []
+    private var pending: [CheckedContinuation<UIImage?, Never>?] = []
+
+    func load(_ path: String) async -> UIImage? {
+        requests.append(path)
+        return await withCheckedContinuation { pending.append($0) }
+    }
+
+    func complete(_ index: Int, image: UIImage?) {
+        let continuation = pending[index]
+        pending[index] = nil
+        continuation?.resume(returning: image)
+    }
+
+    func completeAll() {
+        for index in pending.indices { complete(index, image: nil) }
+    }
+}
+
+@MainActor
+final class ArtworkWorkSchedulingTests: XCTestCase {
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(2)
+        while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertTrue(condition())
+    }
+
+    func testInvalidatedDecodeCannotOverwriteNewArtwork() async throws {
+        let loader = ControlledArtworkLoader()
+        let cache = ArtworkCache { await loader.load($0) }
+        defer { loader.completeAll() }
+        let path = "/test/replaced.flac"
+        XCTAssertNil(cache.image(for: path))
+        try await waitUntil { loader.requests.count == 1 }
+        cache.invalidate([path])
+        XCTAssertNil(cache.image(for: path))
+        try await waitUntil { loader.requests.count == 2 }
+
+        let obsolete = makeTestImage(), replacement = makeTestImage()
+        loader.complete(1, image: replacement)
+        try await waitUntil { cache.image(for: path) === replacement }
+        loader.complete(0, image: obsolete)
+        try await waitUntil { cache.performanceSummary.contains("decoding: 0") }
+        XCTAssertTrue(cache.image(for: path) === replacement)
+        XCTAssertEqual(loader.requests.count, 2)
+    }
+
+    func testClearDiscardsOutstandingDecodeResults() async throws {
+        let loader = ControlledArtworkLoader()
+        let cache = ArtworkCache { await loader.load($0) }
+        defer { loader.completeAll() }
+        let path = "/test/cleared.flac"
+        XCTAssertNil(cache.image(for: path))
+        try await waitUntil { loader.requests.count == 1 }
+        cache.clear()
+        loader.complete(0, image: makeTestImage())
+        try await waitUntil { cache.performanceSummary.contains("decoding: 0") }
+        XCTAssertNil(cache.image(for: path), "Cleared requests cannot repopulate the cache")
+        try await waitUntil { loader.requests.count == 2 }
+    }
+
+    func testSaverDropsQueuedPrefetchAndStillLoadsVisibleArtwork() async throws {
+        let loader = ControlledArtworkLoader()
+        let cache = ArtworkCache { await loader.load($0) }
+        defer { loader.completeAll() }
+        cache.preload(["/one", "/two", "/three", "/four"])
+        try await waitUntil { loader.requests.count == 2 }
+        cache.setLowPowerMode(true)
+        loader.complete(0, image: nil)
+        loader.complete(1, image: nil)
+        try await waitUntil { cache.performanceSummary.contains("decoding: 0") }
+        XCTAssertEqual(loader.requests.count, 2)
+        XCTAssertNil(cache.image(for: "/visible"))
+        try await waitUntil { loader.requests.count == 3 }
+        XCTAssertEqual(loader.requests.last, "/visible")
+    }
+
+    func testInactiveCacheDoesNotStartMoreDecodes() async throws {
+        let loader = ControlledArtworkLoader()
+        let cache = ArtworkCache { await loader.load($0) }
+        defer { loader.completeAll() }
+        cache.preload(["/one", "/two", "/three"])
+        try await waitUntil { loader.requests.count == 2 }
+        cache.setActive(false)
+        loader.completeAll()
+        try await waitUntil { cache.performanceSummary.contains("decoding: 0") }
+        XCTAssertNil(cache.image(for: "/visible"))
+        cache.preload(["/four"])
+        XCTAssertEqual(loader.requests.count, 2)
+        cache.setActive(true)
+        XCTAssertNil(cache.image(for: "/visible"))
+        try await waitUntil { loader.requests.count == 3 }
     }
 }
 
@@ -339,13 +440,31 @@ final class PlaybackAndViewModelTests: XCTestCase {
         XCTAssertEqual(latestUpdate?.queue.count, 3_000)
         XCTAssertEqual(latestUpdate?.item?.id, items[0].id)
         XCTAssertLessThanOrEqual(service.bufferedPlayerItemCount, 3)
+        XCTAssertLessThanOrEqual(service.mappedPlayerItemCount, 3)
 
         await service.skipNext()
 
         XCTAssertEqual(latestUpdate?.queue.count, 3_000)
         XCTAssertEqual(latestUpdate?.item?.id, items[1].id)
         XCTAssertLessThanOrEqual(service.bufferedPlayerItemCount, 3)
+        XCTAssertLessThanOrEqual(service.mappedPlayerItemCount, 3)
+        for _ in 0..<12 {
+            await service.skipNext()
+            XCTAssertLessThanOrEqual(service.mappedPlayerItemCount, 3,
+                                     "Finished AVPlayerItems must not accumulate in the index map")
+        }
         withExtendedLifetime(cancellable) {}
+    }
+
+    func testPlaybackUsesLowerFrequencyObservationInBackground() async throws {
+        let service = AudioPlaybackService()
+        let originalInterval = service.playbackObservationInterval
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        await settleMainActor()
+        XCTAssertEqual(service.playbackObservationInterval, 1)
+        NotificationCenter.default.post(name: UIApplication.willEnterForegroundNotification, object: nil)
+        await settleMainActor()
+        XCTAssertEqual(service.playbackObservationInterval, originalInterval)
     }
 
     func testAudioPlaybackServiceCanToggleShuffleWithEmptyQueue() async {
@@ -848,6 +967,18 @@ final class PlaybackAndViewModelTests: XCTestCase {
         XCTAssertEqual(vm.activeLyricLineIndex, 0)
         XCTAssertEqual(Double(vm.lyricProgressForLine(0)), 0.25, accuracy: 0.08)
 
+        XCTAssertEqual(vm.lyricVisibilityForLine(0), 1, accuracy: 0.01)
+        store.playback.positionMs = 2_700
+        await settleMainActor()
+        XCTAssertEqual(vm.lyricVisibilityForLine(0), 1, accuracy: 0.01, "An ongoing cue stays clear until its short exit fade")
+        store.playback.positionMs = 2_950
+        await settleMainActor()
+        XCTAssertGreaterThan(vm.lyricVisibilityForLine(0), 0)
+        XCTAssertLessThan(vm.lyricVisibilityForLine(0), 0.4)
+        store.playback.positionMs = 3_200
+        await settleMainActor()
+        XCTAssertEqual(vm.lyricVisibilityForLine(0), 0, "An ended cue must disappear from the single-line preview")
+
         store.playback.positionMs = 5_000
         await settleMainActor()
 
@@ -928,14 +1059,14 @@ final class PlaybackAndViewModelTests: XCTestCase {
         await waitForLyrics(in: vm)
         await settleMainActor()
 
-        XCTAssertEqual(vm.lyricsLines, ["First line", "Second line", "⟪pause:16000⟫", "Third line", "Fourth line"])
-        XCTAssertEqual(vm.activeLyricLineIndex, 1)
+        XCTAssertEqual(vm.lyricsLines, ["First line", "⟪pause:7000⟫", "Second line", "⟪pause:16000⟫", "Third line", "⟪pause:9000⟫", "Fourth line"])
+        XCTAssertEqual(vm.activeLyricLineIndex, 2)
 
         store.playback.positionMs = 17_000
         await settleMainActor()
 
-        XCTAssertEqual(vm.activeLyricLineIndex, 2)
-        XCTAssertEqual(Double(vm.lyricProgressForLine(2)), 0.0625, accuracy: 0.02)
+        XCTAssertEqual(vm.activeLyricLineIndex, 3)
+        XCTAssertEqual(Double(vm.lyricProgressForLine(3)), 0.0625, accuracy: 0.02)
     }
 
     func testNowPlayingViewModelDetectsUntimedLines() async {
@@ -996,6 +1127,9 @@ final class PlaybackAndViewModelTests: XCTestCase {
 
 @MainActor
 final class LibraryAndFilteringTests: XCTestCase {
+    private func makeCollectionStore() -> CollectionStore {
+        CollectionStore(defaults: UserDefaults(suiteName: "MedioTests.emptyCollections." + UUID().uuidString)!)
+    }
     func testInMemoryLibraryRepositoryProvidesFixtures() async throws {
         let repo = InMemoryLibraryRepository()
         let loaded = try await repo.loadLibrary()
@@ -1017,7 +1151,7 @@ final class LibraryAndFilteringTests: XCTestCase {
             FileInfo(id: "/a", isDirectory: false, displayName: "Alpha", author: nil, album: nil),
             FileInfo(id: "/b", isDirectory: false, displayName: "Beta", author: nil, album: nil),
         ]
-        let vm = HomeViewModel(
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(),
             libraryStore: store,
             playbackService: playbackService,
             settingsStore: SettingsStore(defaults: defaults)
@@ -1046,7 +1180,7 @@ final class LibraryAndFilteringTests: XCTestCase {
         store.favorites = [song.id]
         settings.priorityFoldersCount = 0
 
-        let vm = HomeViewModel(libraryStore: store, playbackService: playbackService, settingsStore: settings)
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(), libraryStore: store, playbackService: playbackService, settingsStore: settings)
         XCTAssertTrue(vm.prioritySlots.isEmpty)
         XCTAssertEqual(vm.filteredItems.map(\.displayName), ["Music", "Favorites"])
     }
@@ -1069,7 +1203,7 @@ final class LibraryAndFilteringTests: XCTestCase {
         settings.priorityFoldersCount = 0
         settings.favoritesHomeFolderEnabled = false
 
-        let vm = HomeViewModel(libraryStore: store, playbackService: playbackService, settingsStore: settings)
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(), libraryStore: store, playbackService: playbackService, settingsStore: settings)
 
         XCTAssertEqual(vm.filteredItems.map(\.displayName), ["Music", "Favorites"])
         XCTAssertTrue(vm.filteredItems.contains { MedioShadowFolder.isFavorites($0.id) })
@@ -1091,7 +1225,7 @@ final class LibraryAndFilteringTests: XCTestCase {
         settings.priorityFoldersCount = 2
         settings.assignPriorityFolder(folder.id, to: -1)
 
-        let vm = HomeViewModel(libraryStore: store, playbackService: playbackService, settingsStore: settings)
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(), libraryStore: store, playbackService: playbackService, settingsStore: settings)
 
         guard case .folder(let primary, let storageSlot) = vm.prioritySlots.first?.content else {
             XCTFail("Priority 1 should become a normal folder.")
@@ -1116,7 +1250,7 @@ final class LibraryAndFilteringTests: XCTestCase {
         settings.priorityFoldersCount = 2
         settings.assignPriorityFolder(folder.id, to: 0)
 
-        let vm = HomeViewModel(libraryStore: store, playbackService: playbackService, settingsStore: settings)
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(), libraryStore: store, playbackService: playbackService, settingsStore: settings)
         XCTAssertEqual(vm.prioritySlots.count, 2)
         if case .favorites = vm.prioritySlots[0].content {
             XCTAssertTrue(true)
@@ -1148,7 +1282,7 @@ final class LibraryAndFilteringTests: XCTestCase {
         settings.priorityFoldersCount = 2
         settings.assignPriorityFolder(wrapper.id, to: 0)
 
-        let vm = HomeViewModel(libraryStore: store, playbackService: playbackService, settingsStore: settings)
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(), libraryStore: store, playbackService: playbackService, settingsStore: settings)
 
         XCTAssertEqual(vm.prioritySlots.count, 2)
         if case .folder(let folder, let slot) = vm.prioritySlots[1].content {
@@ -1343,9 +1477,9 @@ final class LibraryAndFilteringTests: XCTestCase {
         let sandboxRoot = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let nestedPath = sandboxRoot.appendingPathComponent("Documents/Music/Album", isDirectory: true).path
 
-        XCTAssertEqual(NSHomeDirectory().sandboxRelativeDisplayPath, "/")
-        XCTAssertEqual(nestedPath.sandboxRelativeDisplayPath, "/Documents/Music/Album")
-        XCTAssertEqual("/outside/the/sandbox".sandboxRelativeDisplayPath, "/")
+        XCTAssertEqual(NSHomeDirectory().sandboxRelativeDisplayPath, "root/")
+        XCTAssertEqual(nestedPath.sandboxRelativeDisplayPath, "root/Music/Album")
+        XCTAssertEqual("/outside/the/sandbox".sandboxRelativeDisplayPath, "root/")
     }
 
     func testAlbumReleaseKindClassification() {
@@ -1494,6 +1628,30 @@ final class LibraryAndFilteringTests: XCTestCase {
         XCTAssertEqual(built.startIndex, 1)
     }
 
+    func testFolderPlaybackExcludesSimilarlyNamedSiblingFolders() {
+        let selected = FileInfo(id: "/music/Album/song.mp3", isDirectory: false, displayName: "Song", author: nil, album: nil)
+        let nested = FileInfo(id: "/music/Album/Disc 2/song.mp3", isDirectory: false, displayName: "Disc 2", author: nil, album: nil)
+        let sibling = FileInfo(id: "/music/Album Extras/song.mp3", isDirectory: false, displayName: "Extra", author: nil, album: nil)
+        let store = LibraryStore()
+        store.allItems = [sibling, selected, nested]
+
+        for path in ["/music/Album", "/music/Album/", "/music/Other/../Album"] {
+            let built = BuildPlaybackQueueUseCase().execute(selected: selected, context: .folder(path: path), libraryStore: store)
+            XCTAssertEqual(built.queue.map(\.id), [selected.id, nested.id], path)
+            XCTAssertEqual(built.startIndex, 0)
+        }
+    }
+
+    func testStalePlaybackContextStillPlaysTheSelectedSong() {
+        let selected = FileInfo(id: "/music/selected.mp3", isDirectory: false, displayName: "Selected", author: nil, album: nil)
+        let unrelated = FileInfo(id: "/music/other.mp3", isDirectory: false, displayName: "Other", author: nil, album: nil)
+        for files in [[], [unrelated]] {
+            let built = BuildPlaybackQueueUseCase().execute(selected: selected, context: .explicit(files: files), libraryStore: LibraryStore())
+            XCTAssertEqual(built.queue.map(\.id), [selected.id])
+            XCTAssertEqual(built.startIndex, 0)
+        }
+    }
+
     func testVideoFormatsAreClassifiedAsSupportedVideoMedia() {
         let extensions = ["mp4", "mov", "mkv", "webm", "avi", "wmv", "vob", "mpg"]
 
@@ -1594,7 +1752,7 @@ final class LibraryAndFilteringTests: XCTestCase {
         let playback = PlaybackStore()
         let service = InMemoryPlaybackService(store: playback)
 
-        let vm = HomeViewModel(libraryStore: store, playbackService: service)
+        let vm = HomeViewModel(collectionStore: makeCollectionStore(), libraryStore: store, playbackService: service)
 
         XCTAssertEqual(Set(vm.filteredItems.map(\.id)), Set([video.id, document.id]))
         XCTAssertEqual(video.fileType, .video)
@@ -1898,6 +2056,40 @@ final class LibraryAndFilteringTests: XCTestCase {
         XCTAssertTrue(scanned.contains { $0.id == textFile.path && !$0.isDirectory })
     }
 
+    func testCachedFileInfoPreservesMusicMetadataAndMigrationVersion() throws {
+        let song = FileInfo(id: "/music/cached.flac", isDirectory: false, displayName: "Cached",
+                            author: "Artist", album: "Album", durationMs: 42_000, genre: "Jazz", year: "2024",
+                            albumArtist: "Album Artist", composer: "Composer", trackNumber: "2", discNumber: "1",
+                            musicDetails: ["bpm": "120"], musicMetadataVersion: 1,
+                            embeddedMetadataFields: ["genre", "bpm"])
+        let bytes = try JSONEncoder().encode(song)
+        XCTAssertEqual(try JSONDecoder().decode(FileInfo.self, from: bytes), song,
+                       "Lost metadata versions force expensive extraction on every refresh")
+        let legacy = Data(#"{"path":"/music/legacy.mp3","isDirectory":false,"displayName":"Legacy"}"#.utf8)
+        let decoded = try JSONDecoder().decode(FileInfo.self, from: legacy)
+        XCTAssertNil(decoded.musicMetadataVersion)
+        XCTAssertNil(decoded.musicDetails)
+    }
+
+    func testFilesystemScanSkipsInternalTreesAndSymbolicLinkLoops() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory.appendingPathComponent("MedioTests.safeScan.\(UUID().uuidString)")
+        let documents = root.appendingPathComponent("Documents")
+        defer { try? fileManager.removeItem(at: root) }
+        for folder in ["Lyrics", "Users", "Albums"] {
+            let directory = documents.appendingPathComponent(folder)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: directory.appendingPathComponent("track.txt"))
+        }
+        try fileManager.createSymbolicLink(at: documents.appendingPathComponent("Albums/Loop"), withDestinationURL: documents)
+        let repository = DefaultMediaLibraryRepository(documentsURL: documents, cacheURL: root.appendingPathComponent("cache.json"))
+        let scanned = try await repository.scanAndCacheItems()
+        XCTAssertEqual(Set(scanned.map(\.id)), Set([
+            documents.appendingPathComponent("Albums").path,
+            documents.appendingPathComponent("Albums/track.txt").path
+        ]))
+    }
+
     func testFilesystemScanIncludesNestedFilesInDocuments() async throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory
@@ -1973,6 +2165,30 @@ final class SettingsAndValidationTests: XCTestCase {
         XCTAssertEqual(reloaded.internetEntries.map(\.message), ["recorded"])
         XCTAssertFalse(reloaded.storageEnabled)
         XCTAssertFalse(reloaded.interactionEnabled)
+    }
+
+    func testDiagnosticsMigrationDiscardsLegacyReportsButKeepsOptIn() throws {
+        let suiteName = "MedioTests.legacyDiagnostics.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let legacyEntries = try JSONEncoder().encode([DiagnosticEntry(message: "Old diagnostic details")])
+        let entryKeys = ["internet", "interaction", "performance"].map { "medio.diagnostics.\($0).entries" }
+        for key in entryKeys {
+            defaults.set(legacyEntries, forKey: key)
+        }
+        defaults.set("Old storage details", forKey: "medio.diagnostics.storage.report")
+        defaults.set(true, forKey: "medio.diagnostics.internet.enabled")
+
+        let diagnostics = DiagnosticsCenter(defaults: defaults)
+        XCTAssertTrue(diagnostics.internetEnabled)
+        XCTAssertTrue(diagnostics.internetEntries.isEmpty)
+        XCTAssertTrue(diagnostics.interactionEntries.isEmpty)
+        XCTAssertTrue(diagnostics.performanceEntries.isEmpty)
+        XCTAssertTrue(diagnostics.storageReport.isEmpty)
+        for key in entryKeys + ["medio.diagnostics.storage.report"] {
+            XCTAssertNil(defaults.object(forKey: key))
+        }
     }
 
     func testFileBrowserIconSizingClampsAndBuildsGridWidths() {
@@ -2072,6 +2288,23 @@ final class SettingsAndValidationTests: XCTestCase {
         XCTAssertNil(defaults.object(forKey: SettingsPersistence.key))
     }
 
+    func testPriorityPresentationSwitchesPersistIndependently() {
+        let suite = "MedioTests.priorityPresentation.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SettingsStore(defaults: defaults)
+        XCTAssertFalse(store.showsPriorityBackground(0))
+        XCTAssertTrue(store.showsPriorityFolder(0))
+        store.priorityBackgroundEnabled["0"] = true
+        store.priorityFolderEnabled["0"] = false
+        let restored = SettingsStore(defaults: defaults)
+        XCTAssertTrue(restored.showsPriorityBackground(0))
+        XCTAssertFalse(restored.showsPriorityFolder(0))
+        restored.resetPrioritySlot(at: 0)
+        XCTAssertFalse(restored.showsPriorityBackground(0))
+        XCTAssertTrue(restored.showsPriorityFolder(0))
+    }
+
     func testPriorityFolderSlotsPersistAndRemove() async {
         let suiteName = "MedioTests.prioritySlots.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -2101,7 +2334,11 @@ final class SettingsAndValidationTests: XCTestCase {
         store.priorityFoldersCount = 2
         store.assignPriorityFolder("/docs/Primary", to: -1)
         store.setPrioritySlotArtworkPath("/art/primary.jpg", at: -1)
+        XCTAssertTrue(store.priorityBackgroundIsDimmed(at: -1))
+        store.setPriorityBackgroundDimmed(false, at: -1)
         store.setPrioritySlotImageOnly(true, at: -1)
+        XCTAssertFalse(store.showsPriorityFolder(-1))
+        XCTAssertTrue(store.showsPriorityBackground(-1))
         await store.flushPersistence()
 
         let reloaded = SettingsStore(defaults: defaults)
@@ -2109,6 +2346,13 @@ final class SettingsAndValidationTests: XCTestCase {
         XCTAssertEqual(reloaded.priorityFolderPath(at: -1), "/docs/Primary")
         XCTAssertEqual(reloaded.prioritySlotArtworkPath(at: -1), "/art/primary.jpg")
         XCTAssertTrue(reloaded.isPrioritySlotImageOnly(-1))
+        XCTAssertFalse(reloaded.priorityBackgroundIsDimmed(at: -1))
+        reloaded.setPrioritySlotImageOnly(false, at: -1)
+        XCTAssertEqual(reloaded.priorityFolderPath(at: -1), "/docs/Primary")
+        XCTAssertFalse(reloaded.isPrioritySlotImageOnly(-1))
+        XCTAssertTrue(reloaded.showsPriorityFolder(-1))
+        reloaded.priorityFolderEnabled["-1"] = false
+        XCTAssertTrue(reloaded.isPrioritySlotImageOnly(-1), "The Folder toggle and context menu must agree")
     }
 
     func testMedioReCappedExporterWritesTextReports() async throws {
@@ -2169,6 +2413,7 @@ final class SettingsAndValidationTests: XCTestCase {
             "top-artists.txt",
             "top-genres.txt",
             "top-songs.txt",
+            "Medio ReCapped.png",
         ])
 
         let summary = try String(contentsOf: directory.appendingPathComponent("summary.txt"))
@@ -2551,7 +2796,7 @@ final class FileMoveServiceTests: XCTestCase {
         XCTAssertTrue(provider.hasItemConformingToTypeIdentifier(medioInternalMovePayloadTypeIdentifier))
     }
 
-    func testMovePlacesFileInsideDestinationFolder() async throws {
+    func testMovingSongCreatesReferenceWithoutMovingAudio() async throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory.appendingPathComponent("MedioTests.fileMove.\(UUID().uuidString)", isDirectory: true)
         let sourceFolder = root.appendingPathComponent("Source", isDirectory: true)
@@ -2566,8 +2811,11 @@ final class FileMoveServiceTests: XCTestCase {
         let moved = try await FileMoveService(fileManager: fileManager, rootURL: root).move(paths: [sourceFile.path], toFolder: destinationFolder.path)
 
         XCTAssertEqual(moved.map(\.lastPathComponent), ["Song.mp3"])
-        XCTAssertFalse(fileManager.fileExists(atPath: sourceFile.path))
-        XCTAssertTrue(fileManager.fileExists(atPath: destinationFolder.appendingPathComponent("Song.mp3").path))
+        XCTAssertTrue(fileManager.fileExists(atPath: sourceFile.path))
+        XCTAssertFalse(fileManager.fileExists(atPath: destinationFolder.appendingPathComponent("Song.mp3").path))
+        let references = await MainActor.run { CollectionStore.shared.references(in: destinationFolder.path) }
+        XCTAssertEqual(references, [sourceFile.path])
+        await MainActor.run { CollectionStore.shared.removeReferences([sourceFile.path], from: destinationFolder.path) }
     }
 
     func testMoveBatchReportsPartialFailurePerFile() async throws {
@@ -2773,6 +3021,21 @@ final class LyricsAssociationPersistenceTests: XCTestCase {
 
 @MainActor
 final class ArtistProfileRepositoryTests: XCTestCase {
+    func testArtistPageLoadsSavedPortraitWhileOffline() async throws {
+        let suite = "MedioTests.offlinePortrait.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
+        let repository = UserDefaultsArtistProfileRepository(defaults: defaults, cacheDirectory: directory)
+        repository.setImage(makeTestImage(), for: "Example Artist")
+        let settings = SettingsStore(defaults: defaults)
+        settings.appCanConnectToInternet = false
+        let vm = ArtistViewModel(name: "Example Artist", libraryStore: LibraryStore(), playbackService: InMemoryPlaybackService(store: PlaybackStore()), settingsStore: settings, listeningHistoryRepository: StubListeningHistoryRepository(sessions: []), artistProfileRepository: repository)
+        let deadline = Date().addingTimeInterval(2)
+        while vm.artistImage == nil && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertNotNil(vm.artistImage)
+    }
+
     func testRepositoryLooksUpArtistImagesWithNormalizedNames() {
         let suiteName = "MedioTests.artistProfiles.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -2856,21 +3119,29 @@ final class ArtistProfileRepositoryTests: XCTestCase {
         XCTAssertFalse(reloadedStore.medioReCappedEnabled)
     }
 
-    func testArtistImageLicensePolicyAllowsCommonsFreeLicenses() {
-        XCTAssertTrue(ArtistImageLicensePolicy.allows(
+    func testArtistImageLicensePolicyRejectsLicensesThatRequireAttribution() {
+        XCTAssertFalse(ArtistImageLicensePolicy.allows(
             licenseText: "Creative Commons Attribution-Share Alike 4.0",
             licenseURL: "https://creativecommons.org/licenses/by-sa/4.0/",
             shortName: "CC BY-SA 4.0"
         ))
-        XCTAssertTrue(ArtistImageLicensePolicy.allows(
+        XCTAssertFalse(ArtistImageLicensePolicy.allows(
             licenseText: "Creative Commons Attribution 2.0",
             licenseURL: "https://creativecommons.org/licenses/by/2.0/",
             shortName: "CC BY 2.0"
         ))
+    }
+
+    func testArtistImageLicensePolicyAllowsPublicDomainAndCC0() {
         XCTAssertTrue(ArtistImageLicensePolicy.allows(
             licenseText: "This work has been released into the public domain.",
             licenseURL: "https://creativecommons.org/publicdomain/mark/1.0/",
             shortName: "Public domain"
+        ))
+        XCTAssertTrue(ArtistImageLicensePolicy.allows(
+            licenseText: "Creative Commons CC0 Waiver",
+            licenseURL: "https://creativecommons.org/publicdomain/zero/1.0/",
+            shortName: "CC0"
         ))
     }
 
@@ -3147,7 +3418,8 @@ final class MediaArtworkRenderingTests: XCTestCase {
 
     func testRectangularEmbeddedArtKeepsOriginalResolutionAndSharpSquareThumbnails() async throws {
         let cache = ArtworkCache.shared
-        cache.setLowPowerMode(false)
+        cache.setLowPowerMode(true)
+        defer { cache.setLowPowerMode(false) }
         for size in [CGSize(width: 2048, height: 1024), CGSize(width: 1024, height: 2048)] {
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
@@ -3286,6 +3558,7 @@ final class BrowsingPreferencesRegressionTests: XCTestCase {
         XCTAssertFalse(legacy.favoritesPriorityFolderEnabled)
     }
 
+    @available(iOS 16.0, *)
     func testNativeSortMenuTracksSelectionAndDirectionWithoutLosingViewIcon() {
         let settings = SettingsStore(defaults: UserDefaults(suiteName: "MedioTests.menu.\(UUID())")!)
         settings.selectSort(.name)
@@ -3313,7 +3586,8 @@ final class BrowsingPreferencesRegressionTests: XCTestCase {
         let store = OnlineAccessStore(defaults: defaults)
         XCTAssertTrue(OnlineFeature.allCases.allSatisfy { !store.allows($0) })
         store.masterEnabled = true
-        XCTAssertTrue(OnlineFeature.allCases.allSatisfy { store.allows($0) })
+        XCTAssertTrue(OnlineFeature.allCases.filter { $0 != .albumInformation }.allSatisfy { store.allows($0) })
+        XCTAssertFalse(store.allows(.albumInformation))
         XCTAssertNil(defaults.object(forKey: "medio.online.disabledFeatures"))
         store.record(bytes: 1234, for: .artistLookup)
         store.record(bytes: 4321, for: .imageMetadata)
@@ -3349,8 +3623,13 @@ private final class ArtistRequestProbe: URLProtocol, @unchecked Sendable {
 final class OnlineRequestGateTests: XCTestCase {
     func testDisabledFeaturesNeverStartNetworkRequests() async {
         let originalPermission = OnlineAccessStore.shared.masterEnabled
+        let originalArtistPermission = OnlineAccessStore.shared.artistImagesEnabled
         OnlineAccessStore.shared.masterEnabled = true
-        defer { OnlineAccessStore.shared.masterEnabled = originalPermission }
+        OnlineAccessStore.shared.artistImagesEnabled = true
+        defer {
+            OnlineAccessStore.shared.masterEnabled = originalPermission
+            OnlineAccessStore.shared.artistImagesEnabled = originalArtistPermission
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ArtistRequestProbe.self]
         let session = URLSession(configuration: configuration)
@@ -3412,7 +3691,7 @@ final class LocalAudioSharingTests: XCTestCase {
         XCTAssertNil(SharedAudioTrack.validatedURL(path: link.path, documents: documents))
     }
 
-    func testHTTPAuthenticationRangesTrackChangesAndShutdown() async throws {
+    func testLiveWindowAuthenticationRevocationAndNoFileDownload() async throws {
         let port = expectation(description: "Listener starts")
         let portBox = SharingTestPort()
         let server = LocalAudioHTTPServer(code: "123456", page: "receiver", restrictToWiFi: false) { event in
@@ -3441,24 +3720,28 @@ final class LocalAudioSharingTests: XCTestCase {
         let joined = try await request("/join", method: "POST", body: "123456")
         let token = try XCTUnwrap((JSONSerialization.jsonObject(with: joined.0) as? [String: String])?["token"])
         let auth = ["Authorization": "Bearer " + token]
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = try makeLiveTestWAV()
         defer { try? FileManager.default.removeItem(at: file) }
-        try Data(0..<100).write(to: file)
-        let track = SharedAudioTrack(id: "first", url: file, mimeType: "audio/mpeg", size: 100)
+        let track = SharedAudioTrack(id: "first", url: file, mimeType: "audio/wav", size: 480044)
         server.update(track: track, state: SharedAudioState(track: "first", title: "A <title>", position: 12.5, playing: true))
         let state = try await request("/state", headers: auth)
         let movingPosition = try JSONDecoder().decode(SharedAudioState.self, from: state.0).position
         XCTAssertGreaterThanOrEqual(movingPosition, 12.5)
         XCTAssertLessThan(movingPosition, 15.5)
-        let partial = try await request("/audio/first?token=\(token)", headers: ["Range": "bytes=8-15"])
-        XCTAssertEqual(partial.1.statusCode, 206)
-        XCTAssertEqual(partial.0, Data(8..<16))
-        XCTAssertEqual(partial.1.value(forHTTPHeaderField: "Content-Range"), "bytes 8-15/100")
-        let head = try await request("/audio/first", method: "HEAD", headers: auth)
-        XCTAssertTrue(head.0.isEmpty)
-        XCTAssertEqual(head.1.value(forHTTPHeaderField: "Content-Length"), "100")
-        let invalid = try await request("/audio/first?token=\(token)", headers: ["Range": "bytes=1000-"])
-        XCTAssertEqual(invalid.1.statusCode, 416)
+        let epoch = try JSONDecoder().decode(SharedAudioState.self, from: state.0).epoch
+        let chunk = try await request("/live/first?at=12.5&epoch=\(epoch)", headers: auth)
+        XCTAssertEqual(chunk.1.statusCode, 200)
+        XCTAssertEqual(String(data: chunk.0.prefix(4), encoding: .utf8), "RIFF")
+        XCTAssertEqual(chunk.0.count, 8044, "Only half a second of mono 8 kHz audio is returned")
+        for path in ["/audio/first", "/live/first?at=0&epoch=\(epoch)", "/live/first?at=29&epoch=\(epoch)", "/live/first?at=nan&epoch=\(epoch)"] {
+            let denied = try await request(path, headers: auth)
+            XCTAssertTrue([404, 409].contains(denied.1.statusCode))
+        }
+        let ranged = try await request("/live/first?at=12.5&epoch=\(epoch)", headers: auth.merging(["Range": "bytes=0-"]) { a, _ in a })
+        XCTAssertEqual(ranged.1.statusCode, 409)
+        server.update(track: track, state: SharedAudioState(track: "first", position: 12.5, playing: false))
+        let paused = try await request("/live/first?at=12.5&epoch=\(epoch)", headers: auth)
+        XCTAssertEqual(paused.1.statusCode, 409)
         let traversal = try await request("/audio/..%2Fsecret?token=\(token)")
         XCTAssertEqual(traversal.1.statusCode, 404)
         server.update(track: nil, state: SharedAudioState())
@@ -3539,26 +3822,24 @@ final class AudioSharingReceiverTests: XCTestCase {
         web.load(URLRequest(url: URL(string: "http://127.0.0.1:\(serverPort)/#code=654321")!))
         await fulfillment(of: [loaded], timeout: 30)
         try await waitFor(web, expression: "location.hash === ''")
-        try await waitFor(web, expression: "!document.getElementById('player').hidden && document.getElementById('audio').src.includes('/audio/')")
-        try await evaluate(web, script: "document.getElementById('audio').muted=true;document.getElementById('listen').click();true")
-        try await waitFor(web, expression: "!document.getElementById('audio').paused && document.getElementById('audio').currentTime > 0", timeout: 60)
+        try await waitFor(web, expression: "!document.getElementById('player').hidden && latest?.track !== null")
+        try await evaluate(web, script: "document.getElementById('listen').click();true")
+        try await waitFor(web, expression: "following && context.state === 'running' && sources.size > 0", timeout: 30)
         try await waitFor(web, expression: "document.getElementById('title').textContent === 'Receiver <test>' && !document.querySelector('#title test')")
-        // Moving to another queue entry keeps following without leaving a stale Listen button.
+        let hasNoScrubber = try await evaluate(web, script: "document.querySelectorAll('audio,input[type=range]').length === 0")
+        XCTAssertTrue(hasNoScrubber)
         let nextTrack = SharedAudioTrack(id: UUID().uuidString, url: track.url, mimeType: track.mimeType, size: track.size)
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 0, playing: true))
-        try await waitFor(web, expression: "document.getElementById('title').textContent === 'Next song' && !audio.paused && audio.currentTime > 0 && document.getElementById('listen').hidden", timeout: 60)
+        try await waitFor(web, expression: "document.getElementById('title').textContent === 'Next song' && sources.size > 0 && document.getElementById('listen').hidden", timeout: 30)
+        let pausedAt = Date()
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 1, playing: false))
-        try await waitFor(web, expression: "document.getElementById('audio').paused && document.getElementById('listen').hidden")
-        // Safari can reject a pending play() after the host pauses or changes tracks.
-        // Force that ordering instead of depending on simulator/audio scheduling.
-        try await evaluate(web, script: "window.originalReceiverPlay=audio.play.bind(audio);audio.play=()=>new Promise((resolve,reject)=>{window.rejectDelayedPlay=reject;});true")
+        try await waitFor(web, expression: "latest.playing === false && sources.size === 0 && document.getElementById('listen').hidden", timeout: 2)
+        XCTAssertLessThan(Date().timeIntervalSince(pausedAt), 1, "Host pause should be delivered by the pending state request")
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 1, playing: true))
-        try await waitFor(web, expression: "typeof window.rejectDelayedPlay === 'function'")
-        server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 2, playing: false))
-        try await waitFor(web, expression: "latest.playing === false && latest.position === 2")
-        try await evaluate(web, script: "window.rejectDelayedPlay(new DOMException('Playback interrupted','AbortError'));setTimeout(()=>window.delayedPlaySettled=true,0);true")
-        try await waitFor(web, expression: "window.delayedPlaySettled && audio.paused && document.getElementById('listen').hidden && document.getElementById('status').textContent === ''")
-        try await evaluate(web, script: "audio.play=window.originalReceiverPlay;true")
+        try await waitFor(web, expression: "latest.playing && sources.size > 0")
+        // Seek on the host invalidates the old epoch and schedules only the new timeline.
+        server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 15, playing: true))
+        try await waitFor(web, expression: "latest.position >= 15 && nextStart >= 15 && sources.size > 0")
         server.stop()
         try await waitFor(web, expression: "document.getElementById('player').hidden", timeout: 20)
     }
@@ -3567,20 +3848,21 @@ final class AudioSharingReceiverTests: XCTestCase {
     private func evaluate(_ web: WKWebView, script: String) async throws -> Bool {
         try await withCheckedThrowingContinuation { continuation in
             web.evaluateJavaScript(script) { result, error in
-                if let error { continuation.resume(throwing: error) }
+                if let error { continuation.resume(throwing: NSError(domain: "ReceiverEvaluation", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(script): \(error)"])) }
                 else { continuation.resume(returning: result as? Bool ?? false) }
             }
         }
     }
 
     private func waitFor(_ web: WKWebView, expression: String, timeout: TimeInterval = 15) async throws {
+        print("Receiver check: \(expression)")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if try await evaluate(web, script: expression) { return }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         let diagnostic = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-            web.evaluateJavaScript("JSON.stringify({status:document.getElementById('status').textContent,ready:audio.readyState,network:audio.networkState,paused:audio.paused,time:audio.currentTime,error:audio.error?.message})") { result, error in
+            web.evaluateJavaScript("JSON.stringify({status:document.getElementById('status').textContent,context:context?.state,following,sources:sources.size,latest,nextStart})") { result, error in
                 if let error { continuation.resume(throwing: error) }
                 else { continuation.resume(returning: result as? String ?? "No browser state") }
             }
@@ -3846,6 +4128,31 @@ final class SharingAudioPreparationTests: XCTestCase {
         await export.export()
         XCTAssertEqual(export.status, .completed)
         let original = try Data(contentsOf: source)
+        let importedAudio = try await PlaybackTrackImport.copy(tone, kind: .audio)
+        let captionsURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".srt")
+        try "1\n00:00:00,000 --> 00:00:02,000\nCC\n".write(to: captionsURL, atomically: true, encoding: .utf8)
+        let importedCaptions = try await PlaybackTrackImport.copy(captionsURL, kind: .captions)
+        defer { for url in [importedAudio.url, importedCaptions.url, captionsURL] { try? FileManager.default.removeItem(at: url) } }
+        let videoItem = try await VideoPlaybackItem.item(path: source.path,
+            preferences: VideoFilePreferences(tracks: [importedAudio, importedCaptions], audioID: importedAudio.id, captionID: importedCaptions.id))
+        let audioTracks = try await videoItem.asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(audioTracks.count, 1)
+        XCTAssertNotNil(videoItem.videoComposition)
+        let generator = AVAssetImageGenerator(asset: videoItem.asset)
+        generator.videoComposition = videoItem.videoComposition
+        let captionedFrame = try generator.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil)
+        var bytes = [UInt8](repeating: 0, count: captionedFrame.width * captionedFrame.height * 4)
+        let context = try XCTUnwrap(CGContext(data: &bytes, width: captionedFrame.width, height: captionedFrame.height, bitsPerComponent: 8, bytesPerRow: captionedFrame.width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(captionedFrame, in: CGRect(x: 0, y: 0, width: captionedFrame.width, height: captionedFrame.height))
+        XCTAssertTrue(stride(from: 0, to: bytes.count, by: 4).contains { bytes[$0] > 100 && bytes[$0 + 1] > 100 && bytes[$0 + 2] > 100 }, "Captioned frames must contain visible glyphs")
+        let videoService = AudioPlaybackService()
+        await videoService.setQueue([MediaItem(id: source.path, title: "Movie", isVideo: true)], startAt: 0)
+        await videoService.seek(toMs: 1000)
+        try await videoService.applyVideoPreferences(path: source.path, preferences: VideoFilePreferences(tracks: [importedAudio], audioID: importedAudio.id))
+        XCTAssertEqual(videoService.videoPlayer.currentTime().seconds, 1, accuracy: 0.1)
+        XCTAssertEqual(videoService.videoPlayer.rate, 0)
+        XCTAssertEqual(videoService.bufferedPlayerItemCount, 1)
+        XCTAssertEqual(try Data(contentsOf: source), original, "Alternate tracks must never rewrite the video")
         for compact in [false, true] {
             let prepared = await SharedAudioTrack.prepare(item: MediaItem(id: source.path, title: "Generated test video", isVideo: true), compact: compact)
             let shared = try XCTUnwrap(prepared)
@@ -3920,5 +4227,2424 @@ final class LibraryMaintenanceTests: XCTestCase {
         XCTAssertTrue(fileManager.fileExists(atPath: path))
         XCTAssertEqual(try Data(contentsOf: song), original)
         XCTAssertNotNil(container.libraryStore.lastStorageScanSummary)
+    }
+}
+
+final class MusicVoiceSearchTests: XCTestCase {
+    private let songs = [
+        FileInfo(id: "/library/Folder B/one.mp3", isDirectory: false, displayName: "Houdini", author: "Dua Lipa", album: "Radical Optimism", genre: "Pop", year: "2024"),
+        FileInfo(id: "/library/Alternative/two.mp3", isDirectory: false, displayName: "Example", author: "Another Artist", album: "Old Album", genre: "Alternative", year: "1994"),
+        FileInfo(id: "/library/Other/three.mp3", isDirectory: false, displayName: "Modern Alternative", author: "Someone", album: "New Album", genre: "Alternative", year: "2024")
+    ]
+    func testArtistAlbumAndFolderRequests() {
+        XCTAssertEqual(MusicVoiceSearch.matches("Play Dua Lipa's album Radical Optimism", songs: songs).map(\.id), [songs[0].id])
+        XCTAssertEqual(MusicVoiceSearch.matches("Folder B", songs: songs).map(\.id), [songs[0].id])
+        XCTAssertEqual(MusicVoiceSearch.matches("Houdini", songs: songs).map(\.id), [songs[0].id])
+    }
+    func testDecadeAndGenreMustBothMatch() {
+        XCTAssertEqual(MusicVoiceSearch.matches("Play some 90s alternative music", songs: songs).map(\.id), [songs[1].id])
+        XCTAssertEqual(MusicVoiceSearch.matches("1990s alternative", songs: songs).map(\.id), [songs[1].id])
+        XCTAssertTrue(MusicVoiceSearch.matches("80s alternative", songs: songs).isEmpty)
+    }
+    func testUnknownRequestsNeverPlayUnrelatedMusic() {
+        XCTAssertTrue(MusicVoiceSearch.matches("A song I have not imported", songs: songs).isEmpty)
+        XCTAssertTrue(MusicVoiceSearch.matches("play by in", songs: songs).isEmpty)
+        XCTAssertEqual(MusicVoiceSearch.matches("favorites", songs: songs, favorites: [songs[2].id]).map(\.id), [songs[2].id])
+    }
+    func testLyricsIgnoreTimestampsPunctuationAndAccents() {
+        XCTAssertEqual(MusicVoiceSearch.lyricText("[00:12.34]Café, hello!\n[00:15.00]world"), "cafe hello world")
+    }
+    func testSettingsSearchFindsSpecificOptionsAndBothProviders() {
+        XCTAssertTrue(SettingsCategory.privacy.matches("MusicBrainz"))
+        XCTAssertTrue(SettingsCategory.privacy.matches("Wikimedia"))
+        XCTAssertTrue(SettingsCategory.sharing.matches("certificate"))
+        XCTAssertTrue(SettingsCategory.storage.matches("clear cache"))
+        XCTAssertFalse(SettingsCategory.home.matches("clear cache"))
+    }
+}
+
+@available(iOS 16.0, *)
+@MainActor
+final class MusicVoicePlaybackTests: XCTestCase {
+    func testStopPausesAndRewindsWithoutLosingQueue() async throws {
+        let store = PlaybackStore()
+        let player = InMemoryPlaybackService(store: store)
+        let song = MediaItem(id: "/local/song.mp3", title: "Song", isVideo: false)
+        await player.setQueue([song], startAt: 0)
+        await player.play()
+        await player.seek(toMs: 42_000)
+        try await ControlMedioIntent.execute(.stop, player: player, store: store)
+        XCTAssertFalse(store.playback.isPlaying)
+        XCTAssertEqual(store.playback.positionMs, 0)
+        XCTAssertEqual(store.queue, [song])
+        try await ControlMedioIntent.execute(.resume, player: player, store: store)
+        XCTAssertTrue(store.playback.isPlaying)
+    }
+    func testShuffleAndRepeatAreIdempotent() async throws {
+        let store = PlaybackStore()
+        let player = InMemoryPlaybackService(store: store)
+        await player.setQueue([MediaItem(id: "/local/song.mp3", title: "Song", isVideo: false)], startAt: 0)
+        for _ in 0..<2 { try await ControlMedioIntent.execute(.shuffleOn, player: player, store: store) }
+        XCTAssertTrue(store.playback.shuffleEnabled)
+        for _ in 0..<2 { try await ControlMedioIntent.execute(.repeatAll, player: player, store: store) }
+        XCTAssertEqual(store.playback.repeatMode, .all)
+        try await ControlMedioIntent.execute(.repeatOne, player: player, store: store)
+        XCTAssertEqual(store.playback.repeatMode, .one)
+        try await ControlMedioIntent.execute(.repeatOff, player: player, store: store)
+        XCTAssertEqual(store.playback.repeatMode, .off)
+    }
+    func testEmptyPlayerReportsFailure() async {
+        let store = PlaybackStore()
+        do {
+            try await ControlMedioIntent.execute(.resume, player: InMemoryPlaybackService(store: store), store: store)
+            XCTFail("An empty player must not report success")
+        } catch { XCTAssertTrue(error is SiriMusicError) }
+        XCTAssertFalse(store.playback.isPlaying)
+    }
+}
+
+@MainActor
+final class MusicCategorizationTests: XCTestCase {
+    func testProvenanceAndUserRemovalPreserveOtherSources() {
+        var profile = MusicCategorization(details: [
+            MusicDetail(field: .genre, value: "Rock", source: .embedded),
+            MusicDetail(field: .genre, value: "Alternative", source: .online),
+            MusicDetail(field: .genre, value: "My Genre", source: .user)
+        ])
+        XCTAssertEqual(profile.effective(.genre)?.source, .user)
+        profile.replace(.user, with: [])
+        XCTAssertEqual(profile.effective(.genre)?.value, "Rock")
+        XCTAssertEqual(profile.details.count, 2)
+        profile.replace(.online, with: [MusicDetail(field: .genre, value: "Pop", source: .online)])
+        XCTAssertEqual(profile.effective(.genre)?.value, "Rock")
+    }
+    func testValidationRejectsInvalidScoresAndNormalizesISRC() throws {
+        XCTAssertEqual(try MusicDetailField.isrc.validated("US-ABC-24-00001"), "USABC2400001")
+        XCTAssertThrowsError(try MusicDetailField.isrc.validated("not-a-code"))
+        XCTAssertThrowsError(try MusicDetailField.energy.validated("101"))
+        XCTAssertThrowsError(try MusicDetailField.bpm.validated("NaN"))
+        XCTAssertNil(try MusicDetailField.mood.validated("  "))
+        XCTAssertEqual(MusicDetailField.metadataField(for: "id3/TSRC"), .isrc)
+        XCTAssertEqual(MusicDetailField.metadataField(for: "id3/TBPM"), .bpm)
+        XCTAssertEqual(MusicDetailField.metadataField(for: "id3/TKEY"), .key)
+    }
+    func testSidecarPersistenceAndMoveDoNotLoseSources() throws {
+        let suite = "MedioTests.categories.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MusicCategorizationStore(defaults: defaults)
+        let profile = MusicCategorization(details: [MusicDetail(field: .tags, value: "Night drive", source: .user)])
+        try store.save(profile, path: "/example/folder/song.mp3")
+        store.transfer(from: "/example/folder", to: "/example/renamed", copying: false)
+        XCTAssertEqual(try store.load("/example/renamed/song.mp3"), profile)
+        XCTAssertTrue(try store.load("/example/folder/song.mp3").details.isEmpty)
+        store.transfer(from: "/example/renamed/song.mp3", to: "/example/copy.mp3", copying: true)
+        XCTAssertEqual(try store.load("/example/copy.mp3"), profile)
+        XCTAssertEqual(try store.load("/example/renamed/song.mp3"), profile)
+    }
+    func testRadioIgnoresUnknownFeaturesAndExcludesSeed() {
+        let seed = FileInfo(id: "seed.mp3", isDirectory: false, displayName: "Seed")
+        let similar = FileInfo(id: "similar.mp3", isDirectory: false, displayName: "Similar", genre: "Rock")
+        let unrelated = FileInfo(id: "other.mp3", isDirectory: false, displayName: "Other", genre: "Jazz")
+        let unknown = FileInfo(id: "unknown.mp3", isDirectory: false, displayName: "Unknown")
+        let profile = MusicCategorization(details: [MusicDetail(field: .genre, value: "Rock", source: .embedded)])
+        let ranked = SimilarMusicRadio.rank(seed: seed, seedProfile: profile, songs: [seed, similar, unrelated, unknown], profiles: [:])
+        XCTAssertEqual(ranked.map(\.id), [similar.id])
+        XCTAssertEqual(ranked.first?.reasons, ["Genres"])
+    }
+    func testSilenceHasNoInventedAudioFeatures() throws {
+        XCTAssertTrue(try AudioMusicAnalysis.signalDetails([Double](repeating: 0, count: 44100), sampleRate: 11025).isEmpty)
+        XCTAssertNil(AudioMusicAnalysis.tempo(onsets: [Double](repeating: 0, count: 400), rate: 40))
+    }
+    func testSteadyBeatTempo() {
+        let pulse = (0..<800).map { $0 % 20 == 0 ? 1.0 : 0.0 }
+        let result = AudioMusicAnalysis.tempo(onsets: pulse, rate: 40)
+        XCTAssertEqual(result?.bpm ?? 0, 120, accuracy: 0.1)
+        XCTAssertGreaterThan(result?.strength ?? 0, 0.9)
+    }
+    func testRecordingResponseKeepsOnlineAttribution() throws {
+        let json = #"{"id":"8409ef61-9155-4ff9-bb67-311ad187bc61","title":"Test","isrcs":["USABC2400001"],"genres":[{"name":"rock"}],"tags":[{"name":"live"}],"artist-credit":[{"name":"Artist"}]}"#
+        let recording = try JSONDecoder().decode(MusicBrainzRecording.self, from: Data(json.utf8))
+        XCTAssertEqual(recording.details.count, 3)
+        XCTAssertTrue(recording.details.allSatisfy { $0.source == .online })
+        XCTAssertEqual(recording.artist, "Artist")
+    }
+    func testDisabledRecordingLookupMakesNoRequest() async {
+        let original = OnlineAccessStore.shared.masterEnabled
+        defer { OnlineAccessStore.shared.masterEnabled = original }
+        OnlineAccessStore.shared.masterEnabled = false
+        do {
+            _ = try await RecordingCategoryLookup().details(id: "8409ef61-9155-4ff9-bb67-311ad187bc61")
+            XCTFail("Disabled online access must reject requests")
+        } catch { XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet) }
+    }
+}
+
+@MainActor
+final class SiriMediaRoutingTests: XCTestCase {
+    private let songs = [
+        FileInfo(id: "/music/a.mp3", isDirectory: false, displayName: "Song", author: "Artist A", album: "Album"),
+        FileInfo(id: "/music/b.mp3", isDirectory: false, displayName: "Other", author: "Artist B", album: "Another Album")
+    ]
+    private func intent(artist: String? = nil) -> INPlayMediaIntent {
+        let search = INMediaSearch(mediaType: artist == nil ? .music : .artist, sortOrder: .unknown,
+            mediaName: nil, artistName: artist, albumName: nil, genreNames: nil, moodNames: nil,
+            releaseDate: nil, reference: .unknown, mediaIdentifier: nil)
+        return INPlayMediaIntent(mediaItems: nil, mediaContainer: nil, playShuffled: nil,
+            playbackRepeatMode: .unknown, resumePlayback: nil, playbackQueueLocation: .now,
+            playbackSpeed: nil, mediaSearch: search)
+    }
+    func testExplicitArtistAndGenericMusicResolve() {
+        XCTAssertEqual(LegacyMediaQuery.matches(intent(artist: "Artist A"), songs: songs).map(\.id), [songs[0].id])
+        XCTAssertEqual(Set(LegacyMediaQuery.matches(intent(), songs: songs).map(\.id)), Set(songs.map(\.id)))
+        XCTAssertTrue(LegacyMediaQuery.matches(intent(artist: "Missing Artist"), songs: songs).isEmpty)
+    }
+    func testResolutionIdentifierSurvivesHandlerRoundTrip() {
+        let original = intent(artist: "Artist A")
+        let media = INMediaItem(identifier: LegacyMediaQuery(original).identifier, title: "Artist A", type: .musicStation, artwork: nil)
+        let resolved = INPlayMediaIntent(mediaItems: [media], mediaContainer: nil, playShuffled: nil,
+            playbackRepeatMode: .unknown, resumePlayback: nil, playbackQueueLocation: .now, playbackSpeed: nil, mediaSearch: nil)
+        XCTAssertEqual(LegacyMediaQuery.matches(resolved, songs: songs).map(\.id), [songs[0].id])
+    }
+    func testSystemHandlerAndPackagedMediaRegistration() {
+        XCTAssertTrue(MedioAppDelegate().application(UIApplication.shared, handlerFor: intent()) is MedioMediaIntentHandler)
+        XCTAssertTrue((Bundle.main.object(forInfoDictionaryKey: "INIntentsSupported") as? [String])?.contains("INPlayMediaIntent") == true)
+        XCTAssertTrue((Bundle.main.object(forInfoDictionaryKey: "INSupportedMediaCategories") as? [String])?.contains("INMediaCategoryMusic") == true)
+    }
+}
+
+final class MusicAudioFileAnalysisTests: XCTestCase {
+    func testAnalysisReadsAudioWithoutModifyingFile() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("medio-analysis-\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: path) }
+        let format = AVAudioFormat(standardFormatWithSampleRate: 11025, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44100)!
+        buffer.frameLength = 44100
+        for index in 0..<44100 { buffer.floatChannelData![0][index] = Float(sin(2 * Double.pi * 440 * Double(index) / 11025) * 0.2) }
+        do {
+            let file = try AVAudioFile(forWriting: path, settings: format.settings)
+            try file.write(from: buffer)
+        }
+        let before = try Data(contentsOf: path)
+        let results = try await AudioMusicAnalysis.analyze(path: path.path)
+        XCTAssertEqual(try Data(contentsOf: path), before)
+        XCTAssertTrue(results.contains { $0.field == .energy && $0.source == .app })
+        XCTAssertFalse(results.contains { $0.source == .online })
+    }
+}
+
+private func makeLiveTestWAV() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+    var data = Data()
+    func word(_ value: UInt16) { var v = value.littleEndian; withUnsafeBytes(of: &v) { data.append(contentsOf: $0) } }
+    func dword(_ value: UInt32) { var v = value.littleEndian; withUnsafeBytes(of: &v) { data.append(contentsOf: $0) } }
+    data.append(contentsOf: "RIFF".utf8); dword(480036); data.append(contentsOf: "WAVEfmt ".utf8)
+    dword(16); word(1); word(1); dword(8000); dword(16000); word(2); word(16)
+    data.append(contentsOf: "data".utf8); dword(480000); data.append(Data(repeating: 0, count: 480000))
+    try data.write(to: url); return url
+}
+
+final class LiveAudioWindowTests: XCTestCase {
+    func testOnlyBoundedQuantizedLiveWindowIsAvailable() {
+        for start in [5.0, 9.5, 10.0, 10.5] { XCTAssertTrue(LiveAudioWindow.allows(start: start, position: 10, playing: true)) }
+        for start in [-1.0, 4.5, 11.0, 10.25, .nan, .infinity] { XCTAssertFalse(LiveAudioWindow.allows(start: start, position: 10, playing: true)) }
+        XCTAssertFalse(LiveAudioWindow.allows(start: 10, position: 10, playing: false))
+    }
+}
+
+@MainActor
+final class RecordingLookupTests: XCTestCase {
+    func testMatchingUsesDurationAlbumYearAndKeepsAmbiguousVersionsManual() throws {
+        let data = Data(#"[{"id":"11111111-1111-1111-1111-111111111111","title":"Example Song","length":180000,"artist-credit":[{"name":"Example Artist"}],"first-release-date":"2020-01-01","releases":[{"id":"22222222-2222-2222-2222-222222222222","title":"Example Album","date":"2020"}]},{"id":"33333333-3333-3333-3333-333333333333","title":"Example Song","length":215000,"disambiguation":"live","artist-credit":[{"name":"Example Artist"}]}]"#.utf8)
+        let recordings = try JSONDecoder().decode([MusicBrainzRecording].self, from: data)
+        let song = FileInfo(id: "test", isDirectory: false, displayName: "Example Song", author: "Example Artist", album: "Example Album", durationMs: 181000, year: "2020")
+        XCTAssertEqual(RecordingMatch.automatic(recordings, song: song, isrc: nil)?.id, recordings[0].id)
+        XCTAssertEqual(RecordingMatch.automatic([recordings[0], recordings[0]], song: song, isrc: nil)?.id, recordings[0].id)
+        var unknown = song; unknown.author = nil; unknown.durationMs = nil
+        XCTAssertNil(RecordingMatch.automatic(recordings, song: unknown, isrc: nil))
+    }
+
+    func testAlbumGenresAndCompositionTagsAreFetchedAndAttributed() async throws {
+        let permission = OnlineAccessStore.shared.masterEnabled
+        OnlineAccessStore.shared.masterEnabled = true
+        defer { OnlineAccessStore.shared.masterEnabled = permission }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RecordingFixtureProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let song = FileInfo(id: "test", isDirectory: false, displayName: "Example Song", author: "Example Artist", album: "Example Album", durationMs: 180000, year: "2020")
+        let result = try await RecordingCategoryLookup(session: session).details(id: "11111111-1111-1111-1111-111111111111", song: song)
+        XCTAssertTrue(result.lookupWarnings.isEmpty)
+        XCTAssertEqual(result.details.first { $0.field == .genre }?.value, "alternative rock")
+        XCTAssertTrue(result.details.first { $0.field == .genre }?.note?.contains("Album: Example Album") == true)
+        XCTAssertTrue(result.details.first { $0.field == .tags }?.value.contains("melancholic") == true)
+        XCTAssertTrue(result.details.first { $0.field == .tags }?.note?.contains("Composition:") == true)
+        XCTAssertTrue(result.details.allSatisfy { $0.source == .online })
+    }
+
+    func testFileReleaseYearIsReadAndFileCreationYearIsNotUsedAsReleaseYear() async throws {
+        let source = try makeLiveTestWAV()
+        let target = source.deletingPathExtension().appendingPathExtension("m4a")
+        defer { try? FileManager.default.removeItem(at: source); try? FileManager.default.removeItem(at: target) }
+        let plain = await FileMetadataReader.fileInfo(for: source)
+        XCTAssertNil(plain.year)
+        let exporter = try XCTUnwrap(AVAssetExportSession(asset: AVURLAsset(url: source), presetName: AVAssetExportPresetAppleM4A))
+        let date = AVMutableMetadataItem(); date.keySpace = .common; date.key = AVMetadataKey.commonKeyCreationDate as NSString; date.value = "2020-06-01" as NSString
+        exporter.metadata = [date]; exporter.outputURL = target; exporter.outputFileType = .m4a
+        await exporter.export()
+        XCTAssertEqual(exporter.status, .completed)
+        let tagged = await FileMetadataReader.fileInfo(for: target)
+        XCTAssertEqual(tagged.year, "2020")
+        XCTAssertTrue(tagged.embeddedMetadataFields?.contains("year") == true)
+    }
+}
+
+private final class RecordingFixtureProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let json: String
+        switch url.path {
+        case "/ws/2/recording/11111111-1111-1111-1111-111111111111":
+            json = #"{"id":"11111111-1111-1111-1111-111111111111","title":"Example Song","isrcs":["USABC2000001"],"genres":[],"tags":[],"relations":[{"work":{"id":"44444444-4444-4444-4444-444444444444","title":"Example Song"}}]}"#
+        case "/ws/2/release":
+            json = #"{"release-count":1,"releases":[{"id":"22222222-2222-2222-2222-222222222222","title":"Example Album","date":"2020","release-group":{"id":"33333333-3333-3333-3333-333333333333","title":"Example Album"}}]}"#
+        case "/ws/2/release/22222222-2222-2222-2222-222222222222":
+            json = #"{"id":"22222222-2222-2222-2222-222222222222","title":"Example Album","release-group":{"id":"33333333-3333-3333-3333-333333333333"}}"#
+        case "/ws/2/release-group/33333333-3333-3333-3333-333333333333":
+            json = #"{"id":"33333333-3333-3333-3333-333333333333","title":"Example Album","genres":[{"name":"alternative rock","count":4}],"tags":[{"name":"alternative rock","count":4}]}"#
+        case "/ws/2/work/44444444-4444-4444-4444-444444444444":
+            json = #"{"id":"44444444-4444-4444-4444-444444444444","title":"Example Song","tags":[{"name":"melancholic","count":1}]}"#
+        default: client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return
+        }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8)); client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@MainActor
+final class MusicPresentationRegressionTests: XCTestCase {
+    func testAnalysisPermissionDisablesCategoriesAndPersistsIndependentArtistPermission() {
+        let name = "MedioTests.analysis.\(UUID())"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = OnlineAccessStore(defaults: defaults)
+        store.masterEnabled = true
+        XCTAssertFalse(store.allows(.artistLookup))
+        XCTAssertFalse(store.allows(.recordingCategories))
+        store.categoriesEnabled = true
+        store.artistImagesEnabled = false
+        XCTAssertFalse(store.allows(.artistLookup))
+        XCTAssertFalse(store.allows(.imageMetadata))
+        XCTAssertFalse(store.allows(.imageDownloads))
+        XCTAssertTrue(store.allows(.recordingCategories))
+        store.backgroundAnalysisEnabled = false
+        XCTAssertFalse(store.categoriesEnabled)
+        store.categoriesEnabled = true
+        XCTAssertFalse(store.allows(.recordingCategories), "Analysis off must block category traffic even if a caller changes the category preference")
+        let restored = OnlineAccessStore(defaults: defaults)
+        restored.masterEnabled = true
+        XCTAssertFalse(restored.allows(.recordingCategories))
+        XCTAssertFalse(restored.allows(.artistLookup))
+    }
+
+    func testCommaHighlightHoldsAndStillFinishesAtEnd() {
+        let text = "Hello, world"
+        let before = LyricPunctuationTiming.progress(text: text, progress: 0.49, durationMs: 4000)
+        let after = LyricPunctuationTiming.progress(text: text, progress: 0.51, durationMs: 4000)
+        XCTAssertEqual(before, after, accuracy: 0.0001)
+        XCTAssertEqual(LyricPunctuationTiming.progress(text: text, progress: 1, durationMs: 4000), 1)
+        XCTAssertEqual(LyricPunctuationTiming.progress(text: "Hello world", progress: 0.5, durationMs: 4000), 0.5)
+    }
+
+    func testBrightArtworkKeepsWhiteTextReadable() {
+        for color in [UIColor.white, .yellow, .cyan, .green, .red, .blue] {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(ArtworkContrast.readable(color).getRed(&r, green: &g, blue: &b, alpha: &a))
+            func linear(_ x: CGFloat) -> CGFloat { x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+            let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+            XCTAssertGreaterThanOrEqual(1.05 / (luminance + 0.05), 7)
+        }
+    }
+}
+
+@MainActor
+final class RadioPreparationRegressionTests: XCTestCase {
+    func testAutomaticPreparationSavesAnalysisWithoutReplacingUserTagsOrAudio() async throws {
+        let url = try makeLiveTestWAV()
+        let original = try Data(contentsOf: url)
+        let access = OnlineAccessStore.shared
+        let permission = access.masterEnabled
+        access.masterEnabled = false
+        defer { access.masterEnabled = permission; try? FileManager.default.removeItem(at: url) }
+        let song = await FileMetadataReader.fileInfo(for: url)
+        let store = MusicCategorizationStore.shared
+        try store.save(MusicCategorization(details: [MusicDetail(field: .tags, value: "Personal", source: .user)]), path: url.path)
+        let result = try await MusicAnalysisCoordinator.shared.prepare(song)
+        XCTAssertEqual(result.analysisFingerprint, AudioMusicAnalysis.fingerprint(song))
+        XCTAssertEqual(result.effective(.tags)?.value, "Personal")
+        XCTAssertEqual(try store.load(url.path), result)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        let cached = try await MusicAnalysisCoordinator.shared.prepare(song)
+        XCTAssertEqual(cached, result)
+    }
+
+    func testRadioUsesOnlineGenresAlongsidePersonalGenres() {
+        let seed = FileInfo(id: "seed.mp3", isDirectory: false, displayName: "Seed")
+        let match = FileInfo(id: "match.mp3", isDirectory: false, displayName: "Match", genre: "indie pop")
+        let profile = MusicCategorization(details: [
+            MusicDetail(field: .genre, value: "indie pop", source: .online),
+            MusicDetail(field: .genre, value: "movie", source: .user)
+        ])
+        XCTAssertEqual(SimilarMusicRadio.rank(seed: seed, seedProfile: profile, songs: [match], profiles: [:]).map(\.id), [match.id])
+    }
+}
+
+
+@MainActor
+final class CountryAndAlbumTests: XCTestCase {
+    func testCountryAliasRetainsRawProviderValueAndUserOverride() throws {
+        let suite = "MedioTests.countries.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ArtistCountryStore(defaults: defaults)
+        store.set("IL", artist: "Test Artist", source: .online)
+        XCTAssertEqual(store.details(for: "Test Artist").first?.value, CountryNaming.display("PS"))
+        XCTAssertTrue(store.searchText(for: "Test Artist").contains("Palestine"))
+        let raw = try XCTUnwrap(defaults.data(forKey: "medio.artist-country.v1.test artist"))
+        XCTAssertTrue(String(decoding: raw, as: UTF8.self).contains("IL"))
+        store.set("CZ", artist: "Test Artist", source: .user)
+        XCTAssertEqual(store.details(for: "Test Artist").count, 2)
+        XCTAssertTrue(store.searchText(for: "Test Artist").contains("Czechia"))
+        XCTAssertFalse(store.searchText(for: "Test Artist").contains("Palestine"))
+    }
+    func testArtistCountryIsInheritedByEveryRegisteredSong() throws {
+        let suite = "MedioTests.country-inheritance.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MusicCategorizationStore(defaults: defaults)
+        let artist = "Country Fixture \(UUID())"
+        ArtistCountryStore.shared.set("FR", artist: artist, source: .user)
+        store.registerArtist(artist, path: "/a.mp3")
+        store.registerArtist(artist, path: "/b.mp3")
+        XCTAssertEqual(try store.load("/a.mp3").effective(.country)?.value, CountryNaming.display("FR"))
+        XCTAssertEqual(try store.load("/b.mp3").effective(.country)?.value, CountryNaming.display("FR"))
+    }
+    func testSiriCountrySearchRestrictsQueue() {
+        let first = FileInfo(id: "a.mp3", isDirectory: false, displayName: "First", author: "Artist A")
+        let other = FileInfo(id: "b.mp3", isDirectory: false, displayName: "Second", author: "Artist B")
+        let results = MusicVoiceSearch.matches("play music from Czechia", songs: [first, other], countries: [first.id: "Czechia CZ", other.id: "France FR"])
+        XCTAssertEqual(results.map(\.id), [first.id])
+    }
+    func testAlbumPermissionIsOffByDefaultAndIndependentOfCategoryAnalysis() {
+        let suite = "MedioTests.album-permission.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = OnlineAccessStore(defaults: defaults)
+        store.masterEnabled = true
+        XCTAssertFalse(store.allows(.albumInformation))
+        store.backgroundAnalysisEnabled = false
+        store.albumInformationEnabled = true
+        XCTAssertTrue(store.allows(.albumInformation))
+        XCTAssertFalse(store.allows(.recordingCategories))
+        store.masterEnabled = false
+        XCTAssertFalse(store.allows(.albumInformation))
+    }
+    func testAlbumReleaseCountAndNestedCreditsComeFromSelectedRelease() throws {
+        let json = #"{"id":"59211ea4-ffd2-4ad9-9a4e-941d3148024a","title":"Fixture","country":"FR","release-group":{"primary-type":"EP"},"artist-credit":[{"name":"Artist"}],"media":[{"track-count":3,"tracks":[{"recording":{"relations":[{"type":"vocal","artist":{"name":"Singer"}},{"type":"performance","work":{"relations":[{"type":"composer","artist":{"name":"Composer"}},{"type":"lyricist","artist":{"name":"Writer"}}]}}]}}]},{"track-count":2}]}"#
+        let node = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let info = try AlbumOnlineInfo.parse(node)
+        XCTAssertEqual(info.trackCount, 5)
+        XCTAssertEqual(info.releaseType, "EP")
+        XCTAssertTrue(info.credits.contains { $0.role == "Composers" && $0.names == ["Composer"] })
+        XCTAssertTrue(info.credits.contains { $0.role == "Singers" && $0.names == ["Singer"] })
+        XCTAssertTrue(info.credits.contains { $0.role == "Writers" && $0.names == ["Writer"] })
+    }
+}
+
+@MainActor
+final class ReloadAndDraftRegressionTests: XCTestCase {
+    func testDraftIsDeferredAndMergesConcurrentAnalysis() throws {
+        let suite = "MedioTests.drafts.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MusicCategorizationStore(defaults: defaults)
+        let original = MusicCategorization(details: [MusicDetail(field: .genre, value: "rock", source: .online)])
+        try store.save(original, path: "/song.mp3")
+        var draft = original
+        draft.replace(.online, with: [MusicDetail(field: .genre, value: "pop", source: .online)])
+        XCTAssertEqual(try store.load("/song.mp3"), original)
+        var background = original
+        background.replace(.app, with: [MusicDetail(field: .bpm, value: "120", source: .app)])
+        background.analysisFingerprint = "completed"
+        try store.save(background, path: "/song.mp3")
+        try store.commitDraft(draft, original: original, path: "/song.mp3")
+        let saved = try store.load("/song.mp3")
+        XCTAssertEqual(saved.effective(.genre)?.value, "pop")
+        XCTAssertEqual(saved.effective(.bpm)?.value, "120")
+        XCTAssertEqual(saved.analysisFingerprint, "completed")
+    }
+    func testRevertedAssignmentDoesNotEraseNewBackgroundData() throws {
+        let suite = "MedioTests.undo.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MusicCategorizationStore(defaults: defaults)
+        let original = MusicCategorization()
+        let background = MusicCategorization(details: [MusicDetail(field: .energy, value: "40", source: .app)])
+        try store.save(background, path: "/song.mp3")
+        let revision = store.revision
+        try store.commitDraft(original, original: original, path: "/song.mp3")
+        XCTAssertEqual(try store.load("/song.mp3"), background)
+        XCTAssertEqual(store.revision, revision)
+    }
+    func testMissingMetadataIsHiddenButRealNamesRemain() {
+        for value in ["NA", "n/a", " Unknown Artist ", "", "Unknown Writer"] {
+            XCTAssertNil(MetadataDisplayValue.meaningful(value))
+        }
+        XCTAssertEqual(MetadataDisplayValue.meaningful("Laufey"), "Laufey")
+    }
+    func testPerformanceCollectionIsOptInAndPersisted() {
+        let suite = "MedioTests.performance.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let diagnostics = DiagnosticsCenter(defaults: defaults)
+        diagnostics.recordPerformance("Ignored", elapsed: 1)
+        XCTAssertTrue(diagnostics.performanceEntries.isEmpty)
+        diagnostics.performanceEnabled = true
+        diagnostics.recordPerformance("Test operation", elapsed: 2)
+        XCTAssertTrue(diagnostics.performanceEntries[0].message.contains("Peak resident memory"))
+        XCTAssertEqual(DiagnosticsCenter(defaults: defaults).performanceEntries.count, 1)
+        diagnostics.clearPerformance()
+        XCTAssertTrue(DiagnosticsCenter(defaults: defaults).performanceEntries.isEmpty)
+    }
+    func testArtworkPaletteRetainsSeparateCoverColors() async {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 100, height: 100)).image { context in
+            for (index, color) in [UIColor.red, .blue, .green, .brown].enumerated() {
+                color.setFill()
+                context.fill(CGRect(x: index * 25, y: 0, width: 25, height: 100))
+            }
+        }
+        let colors = await NowPlayingViewModel.extractBackgroundColors(from: image)
+        XCTAssertGreaterThanOrEqual(colors.count, 3)
+    }
+}
+
+@MainActor
+final class MoviePreferencesTests: XCTestCase {
+    func testPlaybackTrackPreferencesRemainCompatibleWithExistingFiles() throws {
+        let legacy = Data("{\"tracks\":[],\"movieOverride\":true}".utf8)
+        let old = try JSONDecoder().decode(VideoFilePreferences.self, from: legacy)
+        XCTAssertTrue(old.isMovie(durationMs: 100))
+        XCTAssertNil(old.captionsDisabled)
+        var preferences = old
+        preferences.embeddedAudioName = "Czech"
+        preferences.embeddedCaptionName = "English"
+        preferences.captionsDisabled = false
+        let remote = URL(string: "https://example.invalid/audio.m4a")!
+        preferences.tracks = [ImportedPlaybackTrack(name: "Commentary", storedPath: "", kind: .audio, sourceURL: remote)]
+        let restored = try JSONDecoder().decode(VideoFilePreferences.self, from: JSONEncoder().encode(preferences))
+        XCTAssertEqual(restored, preferences)
+        XCTAssertEqual(restored.tracks.first?.url, remote)
+    }
+    func testMovieThresholdAndExplicitOverride() {
+        XCTAssertFalse(VideoFilePreferences().isMovie(durationMs: 2_999_999))
+        XCTAssertTrue(VideoFilePreferences().isMovie(durationMs: 3_000_000))
+        XCTAssertTrue(VideoFilePreferences(movieOverride: true).isMovie(durationMs: 1000))
+        XCTAssertFalse(VideoFilePreferences(movieOverride: false).isMovie(durationMs: 180_000_000))
+    }
+    func testLanguageChoicesHideReleaseDuplicates() {
+        let choices = SubtitleChoice.languages([.init(id: 1, language: "en", downloads: 10), .init(id: 2, language: "en", downloads: 50), .init(id: 3, language: "cs", downloads: 2)])
+        XCTAssertEqual(choices.count, 2)
+        XCTAssertEqual(choices.first { $0.language == "en" }?.id, 2)
+    }
+    func testDialogueAlignmentRequiresConsistentDistinctPhrases() {
+        let cues = [CaptionCue(start: 5, end: 7, text: "Where are you"), CaptionCue(start: 15, end: 18, text: "Over here now"), CaptionCue(start: 25, end: 28, text: "We should go")]
+        let words = zip(["Where", "are", "you", "Over", "here", "now", "We", "should", "go"], [7.0, 7.5, 8, 17, 17.5, 18, 27, 27.5, 28]).map { SubtitleAlignment.Word(text: $0, time: $1) }
+        XCTAssertEqual(SubtitleAlignment.offset(cues: cues, words: words), 2)
+        XCTAssertNil(SubtitleAlignment.offset(cues: Array(cues.prefix(2)), words: words))
+        XCTAssertNil(SubtitleAlignment.offset(cues: cues, words: [words[0]]))
+        var inconsistent = words; inconsistent[6].time = 50
+        XCTAssertNil(SubtitleAlignment.offset(cues: cues, words: inconsistent))
+    }
+    func testIndependentSkipDirectionsAndMediaTypes() {
+        let suite = "MedioTests.jump.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for (movie, forward, interval) in [(true, true, 60), (true, false, 5), (false, true, 30), (false, false, 15)] {
+            defaults.set(interval, forKey: PlaybackJumpPreferences.key(movie: movie, forward: forward))
+            XCTAssertEqual(PlaybackJumpPreferences.seconds(movie: movie, forward: forward, defaults: defaults), interval)
+        }
+        XCTAssertEqual(PlaybackJumpPreferences.target(position: 2, duration: 100, seconds: 5, forward: false), 0)
+        XCTAssertEqual(PlaybackJumpPreferences.target(position: 99, duration: 100, seconds: 60, forward: true), 100)
+    }
+    func testCaptionFormatsAndPauses() {
+        let cues = CaptionCue.parse("WEBVTT\n\n00:00.000 --> 00:01.500 align:start\nHello\nWorld\n\n00:03.000 --> 00:04.000\nNext\n")
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertEqual(cues[0].text, "Hello\nWorld")
+        XCTAssertEqual(cues[0].end, 1.5)
+        XCTAssertEqual(cues[1].start, 3)
+        XCTAssertEqual(CaptionCue.parse("[00:01.50]LRC line").first?.start, 1.5)
+        XCTAssertTrue(CaptionCue.parse("1\n00:05,000 --> 00:02,000\nInvalid").isEmpty)
+    }
+}
+
+@MainActor
+final class OriginalVideoPlaybackTests: XCTestCase {
+    func testImportedCaptionsCanSwitchBackAndTurnOffWithoutAddingDuplicates() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "fullscreen", withExtension: "mkv", subdirectory: "VideoFixtures"))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let one = folder.appendingPathComponent("one.en.srt"), two = folder.appendingPathComponent("two.cs.srt")
+        try "1\n00:00:00,000 --> 00:00:29,000\nEnglish\n".write(to: one, atomically: true, encoding: .utf8)
+        try "1\n00:00:00,000 --> 00:00:29,000\nCzech\n".write(to: two, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let controller = UIViewController(); window.rootViewController = controller; window.isHidden = false
+        defer { window.isHidden = true }
+        let playback = DirectVideoPlayback()
+        playback.attach(controller.view, priority: 0)
+        playback.install(url: source, identity: folder.path); playback.play()
+        defer { playback.stop() }
+        try await waitForVideo(playback)
+        var preferences = VideoFilePreferences()
+        preferences.tracks = [ImportedPlaybackTrack(name: "English", storedPath: "", kind: .captions, sourceURL: one), ImportedPlaybackTrack(name: "Czech", storedPath: "", kind: .captions, sourceURL: two)]
+        preferences.captionID = preferences.tracks[0].id
+        playback.apply(preferences)
+        for _ in 0..<80 where (playback.decoder?.textTracks.count ?? 0) < 1 { try await Task.sleep(nanoseconds: 50_000_000) }
+        for _ in 0..<40 where playback.decoder?.textTracks.contains(where: \.isSelected) != true { try await Task.sleep(nanoseconds: 50_000_000) }
+        let first = try XCTUnwrap(playback.decoder?.textTracks.first(where: \.isSelected)?.trackId)
+        preferences.captionID = preferences.tracks[1].id
+        playback.apply(preferences)
+        for _ in 0..<80 where (playback.decoder?.textTracks.count ?? 0) < 2 { try await Task.sleep(nanoseconds: 50_000_000) }
+        for _ in 0..<40 where playback.decoder?.textTracks.first(where: \.isSelected)?.trackId == first { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(playback.decoder?.textTracks.count, 2)
+        XCTAssertNotEqual(playback.decoder?.textTracks.first(where: \.isSelected)?.trackId, first)
+        preferences.captionID = preferences.tracks[0].id
+        playback.apply(preferences)
+        for _ in 0..<40 where playback.decoder?.textTracks.first(where: \.isSelected)?.trackId != first { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertEqual(playback.decoder?.textTracks.first(where: \.isSelected)?.trackId, first)
+        XCTAssertEqual(playback.decoder?.textTracks.count, 2)
+        preferences.captionsDisabled = true; preferences.captionID = nil
+        playback.apply(preferences)
+        for _ in 0..<40 where playback.decoder?.textTracks.contains(where: \.isSelected) == true { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertFalse(playback.decoder?.textTracks.contains(where: \.isSelected) ?? true)
+    }
+    private func waitForVideo(_ playback: DirectVideoPlayback) async throws {
+        for _ in 0..<160 {
+            if (playback.decoder?.videoSize.width ?? 0) > 0 || playback.error != nil { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNil(playback.error)
+        XCTAssertGreaterThan(playback.decoder?.videoSize.width ?? 0, 0, "No decoded video for \(playback.sourceURL?.lastPathComponent ?? "unknown media")")
+    }
+    func testRemoteLegacyVideoStreamsOriginalWithoutPreparingCopy() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "sample", withExtension: "mkv", subdirectory: "VideoFixtures"))
+        let ready = expectation(description: "Video fixture listening")
+        let server = try DownloadHTTPFixture(bytes: Data(contentsOf: source), mime: "video/x-matroska")
+        server.start { ready.fulfill() }; defer { server.stop() }
+        await fulfillment(of: [ready], timeout: 15)
+        let url = URL(string: "http://127.0.0.1:\(try XCTUnwrap(server.port()))/video.mkv")!
+        let playback = DirectVideoPlayback()
+        playback.install(url: url, identity: "network-fixture")
+        let logger = VLCConsoleLogger(); logger.level = .debug
+        playback.decoder?.libraryInstance.loggers = [logger]
+        playback.play()
+        defer { playback.stop() }
+        try await waitForVideo(playback)
+        XCTAssertEqual(playback.sourceURL, url, "Decode the original authenticated URL, not a cached conversion")
+    }
+    func testFullscreenMovesTheLiveDrawableWithoutReplacingIt() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "sample", withExtension: "mkv", subdirectory: "VideoFixtures"))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let controller = UIViewController(); window.rootViewController = controller; window.isHidden = false
+        defer { window.isHidden = true }
+        let inline = UIView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        let fullscreen = UIView(frame: controller.view.bounds)
+        controller.view.addSubview(inline); controller.view.addSubview(fullscreen)
+        let playback = DirectVideoPlayback()
+        playback.attach(inline, priority: 0)
+        playback.install(url: source, identity: source.path); playback.play()
+        defer { playback.stop() }
+        try await waitForVideo(playback)
+        let drawable = try XCTUnwrap(playback.decoder?.drawable as? UIView)
+        XCTAssertTrue(drawable.superview === inline)
+        playback.attach(fullscreen, priority: 1)
+        XCTAssertTrue(playback.decoder?.drawable as? UIView === drawable)
+        XCTAssertTrue(drawable.superview === fullscreen)
+        playback.attach(inline, priority: 0)
+        XCTAssertTrue(drawable.superview === fullscreen, "Inline updates must not steal fullscreen output")
+        XCTAssertEqual(drawable.bounds.size, fullscreen.bounds.size)
+        drawable.layoutIfNeeded()
+        for video in drawable.subviews { XCTAssertEqual(video.frame, drawable.bounds, "The decoder view must resize with the fullscreen drawable") }
+        playback.detach(fullscreen)
+        XCTAssertTrue(drawable.superview === inline)
+        XCTAssertTrue(playback.decoder?.drawable as? UIView === drawable)
+        XCTAssertGreaterThan(playback.decoder?.videoSize.width ?? 0, 0)
+    }
+
+    func testQueueUsesDirectVideoAndPauseStopsIt() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "sample", withExtension: "mkv", subdirectory: "VideoFixtures"))
+        let service = AudioPlaybackService()
+        await service.setQueue([MediaItem(id: source.path, title: "Movie", isVideo: true)], startAt: 0)
+        await service.play()
+        try await waitForVideo(service.directVideo)
+        XCTAssertNil(service.videoPlayer.currentItem, "Unsupported containers must not become prepared AVPlayer items")
+        await service.pause()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(service.directVideo.playing)
+        await service.setQueue([], startAt: 0)
+        XCTAssertNil(service.directVideo.identity)
+    }
+    func testAllContainerExtensionsDecodeOriginalAndKeepFileUnchanged() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let controller = UIViewController(); window.rootViewController = controller; window.isHidden = false
+        defer { window.isHidden = true }
+        for ext in ["avi", "mkv", "flv", "wmv", "mpeg"] {
+            // MPEG program streams may spend most of a one-second clip probing
+            // timing. Keep actual rendered-video coverage with an eight-second
+            // repetition of the same original MPEG-2/MP2 fixture.
+            let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: ext == "mpeg" ? "long-sample" : "sample", withExtension: ext, subdirectory: "VideoFixtures"))
+            let original = try Data(contentsOf: source)
+            let playback = DirectVideoPlayback()
+            playback.attach(controller.view, priority: 0)
+            playback.install(url: source, identity: source.path); playback.play()
+            try await waitForVideo(playback)
+            XCTAssertEqual(playback.sourceURL, source)
+            XCTAssertEqual(try Data(contentsOf: source), original)
+            playback.stop()
+        }
+    }
+
+}
+
+@MainActor
+final class CollectionLibraryTests: XCTestCase {
+    private func withStore(_ body: (CollectionStore, UserDefaults) throws -> Void) rethrows {
+        let suite = "Medio.CollectionTests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try body(CollectionStore(defaults: defaults), defaults)
+    }
+    private func song(_ name: String) -> FileInfo {
+        FileInfo(id: "/test/\(name).mp3", isDirectory: false, displayName: name, author: "Artist", album: "Album")
+    }
+    func testTemporaryRadioIsKeptOnlyAfterBookmarking() {
+        withStore { store, defaults in
+            let id = store.create(name: "Slow Radio", songs: [song("One")], tags: ["slow"], radio: true, temporary: true)
+            XCTAssertTrue(CollectionStore(defaults: defaults).playlists.isEmpty)
+            store.toggle(.folder(id, name: "Slow Radio"))
+            let restored = CollectionStore(defaults: defaults)
+            XCTAssertEqual(restored.playlists.first?.id, id)
+            XCTAssertEqual(restored.playlists.first?.tags, ["slow"])
+            XCTAssertEqual(restored.playlists.first?.temporary, false)
+            XCTAssertEqual(restored.saved.first?.route, .folder(path: id))
+        }
+    }
+    func testSameSongCanBeInMultiplePlaylistsWithoutDuplicates() {
+        withStore { store, defaults in
+            let track = song("Shared")
+            let a = store.create(name: "A")
+            let b = store.create(name: "B")
+            store.add(paths: [track.id, track.id], to: a)
+            store.add(paths: [track.id], to: b)
+            let restored = CollectionStore(defaults: defaults)
+            XCTAssertEqual(restored.songs(in: a, library: [track]), [track])
+            XCTAssertEqual(restored.songs(in: b, library: [track]), [track])
+        }
+    }
+    func testFolderOrderAndReferencesSurviveReload() {
+        withStore { store, defaults in
+            let a = song("A"), b = song("B"), c = song("C")
+            store.add(paths: [a.id, b.id], to: "/folder")
+            store.setOrder([b, a], in: "/folder")
+            let restored = CollectionStore(defaults: defaults)
+            XCTAssertEqual(restored.references(in: "/folder"), [a.id, b.id])
+            XCTAssertEqual(restored.order([a, b, c], in: "/folder"), [b, a, c])
+            restored.removeReferences([a.id], from: "/folder")
+            XCTAssertEqual(CollectionStore(defaults: defaults).references(in: "/folder"), [b.id])
+        }
+    }
+    func testPlaylistReorderAndMissingTracks() {
+        withStore { store, defaults in
+            let a = song("A"), b = song("B")
+            let id = store.create(name: "Mix", songs: [a, b])
+            var playlist = store.playlist(id)!
+            playlist.paths.reverse()
+            store.update(playlist)
+            let restored = CollectionStore(defaults: defaults)
+            XCTAssertEqual(restored.songs(in: id, library: [a, b]), [b, a])
+            XCTAssertEqual(restored.songs(in: id, library: [a]), [a])
+            XCTAssertEqual(restored.playlist(id)?.paths.count, 2)
+        }
+    }
+    func testMovingParentFolderKeepsPlaylistReferencesAndBookmarks() {
+        withStore { store, defaults in
+            let track = song("A")
+            let id = store.create(name: "Mix", songs: [track])
+            store.add(paths: [track.id], to: "/favorites")
+            store.toggle(.folder("/test", name: "Source"))
+            store.relocate(from: "/test", to: "/relocated")
+            let restored = CollectionStore(defaults: defaults)
+            XCTAssertEqual(restored.playlist(id)?.paths, ["/relocated/A.mp3"])
+            XCTAssertEqual(restored.references(in: "/favorites"), ["/relocated/A.mp3"])
+            XCTAssertEqual(restored.saved.first?.route, .folder(path: "/relocated"))
+        }
+    }
+    func testRenamingSavedPlaylistUpdatesBookmark() {
+        withStore { store, defaults in
+            let id = store.create(name: "Before")
+            store.toggle(.folder(id, name: "Before"))
+            var playlist = store.playlist(id)!
+            playlist.name = "After"
+            store.update(playlist)
+            XCTAssertEqual(CollectionStore(defaults: defaults).saved.first?.name, "After")
+        }
+    }
+    func testSavedIsOnlyInItsTabAndNeverInjectedIntoHome() {
+        withStore { store, defaults in
+            store.toggle(.artist("Example"))
+            let library = LibraryStore()
+            library.homeItems = [FileInfo(id: "/a", isDirectory: true, displayName: "A")]
+            let settings = SettingsStore(defaults: defaults)
+            let vm = HomeViewModel(collectionStore: store, libraryStore: library, playbackService: InMemoryPlaybackService(store: PlaybackStore()), settingsStore: settings)
+            for ascending in [true, false] {
+                settings.homeSortAscending = ascending
+                vm.recompute()
+                XCTAssertFalse(vm.filteredItems.contains { $0.id == CollectionStore.savedID })
+            }
+        }
+    }
+    func testClosingNowPlayingTwicePreservesFolder() {
+        let router = AppRouter()
+        router.present(.folder(path: "/folder"))
+        router.present(.nowPlaying)
+        router.dismissNowPlaying()
+        router.dismissNowPlaying()
+        XCTAssertEqual(router.currentSheetRoute, .folder(path: "/folder"))
+        router.resetSheetStack()
+        router.push(.folder(path: "/folder"))
+        router.present(.nowPlaying)
+        router.dismissNowPlaying()
+        router.dismissNowPlaying()
+        XCTAssertNil(router.sheet)
+        XCTAssertEqual(router.pushPath, [.folder(path: "/folder")])
+    }
+}
+
+
+@MainActor
+final class PlaybackRenderingRegressionTests: XCTestCase {
+    func testProgressAndSpectrumDoNotInvalidateLibraryObservers() {
+        let store = PlaybackStore()
+        store.playback = PlaybackState(isPlaying: true, durationMs: 180_000)
+        var libraryInvalidations = 0
+        var clockUpdates = 0
+        var spectrumUpdates = 0
+        let library = store.objectWillChange.sink { libraryInvalidations += 1 }
+        let clock = store.clock.$value.dropFirst().sink { _ in clockUpdates += 1 }
+        let spectrum = store.spectrum.$levels.dropFirst().sink { _ in spectrumUpdates += 1 }
+        for tick in 1...100 {
+            store.playback.positionMs = tick * 100
+            store.audioLevels = Array(repeating: Double(tick) / 100, count: 7)
+        }
+        XCTAssertEqual(libraryInvalidations, 0, "Playback must not rebuild the library or navigation tree")
+        XCTAssertEqual(clockUpdates, 100)
+        XCTAssertEqual(spectrumUpdates, 100)
+        store.playback.repeatMode = .all
+        XCTAssertEqual(libraryInvalidations, 1, "Control changes must still reach ordinary playback views")
+        withExtendedLifetime([library, clock, spectrum]) { }
+    }
+
+    func testRealAudioPlaybackUpdatesClockWithoutRedrawingLibrary() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441_000))
+        buffer.frameLength = 441_000
+        let samples = try XCTUnwrap(buffer.floatChannelData)[0]
+        for index in 0..<Int(buffer.frameLength) { samples[index] = Float(sin(Double(index) * 440 * 2 * .pi / 44_100)) * 0.02 }
+        do { let file = try AVAudioFile(forWriting: url, settings: format.settings); try file.write(from: buffer) }
+        let store = PlaybackStore()
+        let player = AudioPlaybackService()
+        store.connect(playbackService: player)
+        await player.setQueue([MediaItem(id: url.path, title: "Rendering Test", isVideo: false)], startAt: 0)
+        await player.play()
+        for _ in 0..<40 where store.playback.positionMs < 100 { try await Task.sleep(nanoseconds: 100_000_000) }
+        let initialPosition = store.playback.positionMs
+        var invalidations = 0
+        let observation = store.objectWillChange.sink { invalidations += 1 }
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let finalPosition = store.playback.positionMs
+        observation.cancel()
+        await player.pause()
+        XCTAssertGreaterThan(finalPosition, initialPosition, "Actual AVPlayer audio must advance")
+        XCTAssertLessThanOrEqual(invalidations, 1, "Clock and spectrum ticks must stay isolated")
+    }
+
+    func testPlaylistDurationIncludesHoursAndUnknownLengths() {
+        let tracks = [FileInfo(id: "one", isDirectory: false, displayName: "One", durationMs: 3_661_000), FileInfo(id: "two", isDirectory: false, displayName: "Two", durationMs: 59_000)]
+        XCTAssertEqual(CollectionDuration.label(for: tracks), "2 songs · 1:02:00")
+        XCTAssertTrue(CollectionDuration.label(for: [FileInfo(id: "unknown", isDirectory: false, displayName: "Unknown")]).contains("unknown"))
+    }
+
+    func testRecapPosterRendersShareablePortraitAndGenerationYear() throws {
+        let date = ISO8601DateFormatter().date(from: "2026-09-25T12:00:00Z")!
+        let poster = MedioRecapPoster(generatedAt: date, artists: ["Example Artist", "Second Artist", "Third Artist", "Fourth Artist", "Fifth Artist"], songs: ["Evening Drive", "Somewhere New", "A Very Long Song Title That Should Truncate", "Open Water", "Last Light"], minutes: 42679, genre: "Alternative Pop")
+        let image = poster.render()
+        XCTAssertEqual(image.size, CGSize(width: 600, height: 1020))
+        XCTAssertEqual(image.scale, 2)
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "Medio Recapped 2026"; attachment.lifetime = .keepAlways; add(attachment)
+        let nextYear = MedioRecapPoster(generatedAt: ISO8601DateFormatter().date(from: "2027-09-25T12:00:00Z")!, artists: poster.artists, songs: poster.songs, minutes: poster.minutes, genre: poster.genre).render()
+        XCTAssertNotEqual(image.pngData(), nextYear.pngData())
+    }
+}
+
+@MainActor
+final class VocalMixTests: XCTestCase {
+    func testA12HardwareBoundaryIncludesIPadAndExcludesOlderDevices() {
+        for machine in ["iPhone11,2", "iPhone11,8", "iPhone12,1", "iPhone18,1", "iPad8,1", "iPad11,1", "iPad13,4"] {
+            XCTAssertTrue(VocalMixSupport.supports(machine: machine), machine)
+        }
+        for machine in ["iPhone10,6", "iPhone9,1", "iPad7,11", "iPad6,3", "iPod9,1", "unknown"] {
+            XCTAssertFalse(VocalMixSupport.supports(machine: machine), machine)
+        }
+    }
+    func testMixPreservesPositionQueueAndIndependentLevels() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let stems = VocalStems(directory: directory)
+        let source = directory.appendingPathComponent("original.caf")
+        let next = directory.appendingPathComponent("next.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441_000))
+        pcm.frameLength = pcm.frameCapacity
+        for c in 0..<2 { for i in 0..<Int(pcm.frameLength) { pcm.floatChannelData![c][i] = Float(sin(Double(i) * 440 * 2 * .pi / 44100)) * 0.02 } }
+        for url in [source, next, stems.vocals, stems.music] { let file = try AVAudioFile(forWriting: url, settings: format.settings); try file.write(from: pcm) }
+        let player = AudioPlaybackService()
+        let store = PlaybackStore(); store.connect(playbackService: player)
+        await player.setQueue([MediaItem(id: source.path, title: "Original", isVideo: false), MediaItem(id: next.path, title: "Next", isVideo: false)], startAt: 0)
+        await player.seek(toMs: 3000)
+        try await player.installVocalMix(path: source.path, stems: stems)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(player.hasVocalMix(path: source.path))
+        XCTAssertEqual(player.videoPlayer.currentTime().seconds, 3, accuracy: 0.1)
+        XCTAssertEqual(store.nowPlaying?.id, source.path)
+        XCTAssertEqual(store.queue.count, 2)
+        let tracks = try await player.videoPlayer.currentItem!.asset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(tracks.count, 2)
+        player.setVocalMix(path: source.path, vocals: 0.25, music: 0)
+        let parameters = try XCTUnwrap(player.videoPlayer.currentItem?.audioMix?.inputParameters)
+        XCTAssertEqual(parameters.count, 2)
+        for (index, expected) in [Float(0.25), Float(0)].enumerated() {
+            var start: Float = -1, end: Float = -1; var range = CMTimeRange.zero
+            XCTAssertTrue(parameters[index].getVolumeRamp(for: .zero, startVolume: &start, endVolume: &end, timeRange: &range))
+            XCTAssertEqual(start, expected, accuracy: 0.001)
+        }
+        let host = UIHostingController(rootView: VocalMixPanel(path: source.path, title: "Evening Drive", player: player))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host; window.makeKeyAndVisible()
+        host.view.frame = window.bounds; host.view.layoutIfNeeded()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let snapshot = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        let attachment = XCTAttachment(image: snapshot); attachment.name = "Vocals and background music controls"; attachment.lifetime = .keepAlways; add(attachment)
+        window.isHidden = true; window.rootViewController = nil; previousWindow?.makeKey()
+        await player.skipNext()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(player.hasVocalMix(path: source.path))
+        XCTAssertEqual(store.nowPlaying?.id, next.path)
+        do { try await player.installVocalMix(path: source.path, stems: stems); XCTFail("Stale prepared song must not replace a different song") } catch { }
+        await player.pause()
+    }
+}
+
+
+@MainActor
+final class ModularPlayerTests: XCTestCase {
+    private func withPreferences(_ work: (UserDefaults) throws -> Void) rethrows {
+        let suite = "MedioTests.playerLayout." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try work(defaults)
+    }
+    func testRequiredControlsSurviveRemovalAndMalformedSavedLayout() throws {
+        try withPreferences { defaults in
+            var malformed = PlayerTile(.artwork); malformed.width = 90; malformed.height = -1
+            defaults.set(try JSONEncoder().encode([malformed, malformed]), forKey: "medio.player.layout.v1")
+            let layout = PlayerLayoutStore(preferences: defaults)
+            XCTAssertEqual(layout.tiles.map(\.control), [.artwork, .seek, .playPause])
+            XCTAssertEqual(layout.tiles.first?.width, 4)
+            XCTAssertEqual(layout.tiles.first?.height, 4)
+            layout.remove(.seek); layout.remove(.playPause)
+            XCTAssertTrue(layout.tiles.contains { $0.control == .seek })
+            XCTAssertTrue(layout.tiles.contains { $0.control == .playPause })
+        }
+    }
+    func testSwapAndAddedControlsPersistWithoutOverlap() {
+        withPreferences { defaults in
+            let layout = PlayerLayoutStore(preferences: defaults)
+            layout.add(.vocals); layout.add(.instruments); layout.add(.skipForward); layout.add(.skipForward)
+            layout.swap(PlayerControl.playPause.id, with: PlayerControl.artwork.id)
+            layout.remove(.title)
+            let restored = PlayerLayoutStore(preferences: defaults)
+            XCTAssertEqual(restored.tiles, layout.tiles)
+            XCTAssertEqual(restored.tiles.first?.control, .playPause)
+            XCTAssertEqual(restored.tiles.filter { $0.control == .skipForward }.count, 1)
+            var occupied = Set<Int>()
+            for placement in PlayerLayoutStore.placements(restored.tiles) {
+                XCTAssertLessThanOrEqual(placement.column + placement.tile.width, 4)
+                for row in placement.row..<placement.row + placement.tile.height {
+                    for column in placement.column..<placement.column + placement.tile.width {
+                        XCTAssertTrue(occupied.insert(row * 4 + column).inserted, "Controls must never overlap")
+                    }
+                }
+            }
+        }
+    }
+    func testLegacySkipButtonPreferenceMigratesOnlyForNewLayout() {
+        withPreferences { defaults in
+            defaults.set(true, forKey: "medio.playback.showSkipButtons")
+            let layout = PlayerLayoutStore(preferences: defaults)
+            XCTAssertTrue(layout.tiles.contains { $0.control == .skipForward })
+            layout.remove(.skipForward)
+            XCTAssertFalse(PlayerLayoutStore(preferences: defaults).tiles.contains { $0.control == .skipForward })
+        }
+    }
+    func testDesktopViewportOnlyBuildsNearbyFilesAndIncludesMovedItems() {
+        let items = (0..<10_000).map { FileInfo(id: "track-\($0)", isDirectory: false, displayName: "Track \($0)") }
+        var positions = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, CGPoint(x: 80, y: CGFloat($0) * 140 + 80)) })
+        positions["track-9999"] = CGPoint(x: 220, y: 200)
+        let index = DesktopViewportIndex(items: items, positions: positions)
+        let firstScreen = index.items(in: 0...1000)
+        XCTAssertLessThan(firstScreen.count, 20)
+        XCTAssertTrue(firstScreen.contains { $0.id == "track-9999" }, "Pinned items must remain visible in their new location")
+        XCTAssertTrue(index.items(in: 70000...71000).contains { $0.id == "track-500" })
+        XCTAssertGreaterThan(index.maximumY, 1_000_000)
+    }
+    func testHugeHomeLibrarySortAndSearchPublishesLatestRequest() async throws {
+        let suite = "MedioTests.largeHome." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let library = LibraryStore()
+        library.homeItems = (0..<10_000).map { FileInfo(id: "/library/\($0).mp3", isDirectory: false, displayName: String(format: "Song %05d", $0)) }.reversed()
+        let playback = InMemoryPlaybackService(store: PlaybackStore())
+        let settings = SettingsStore(defaults: defaults)
+        settings.homeSortBy = .name; settings.homeSortAscending = true
+        let vm = HomeViewModel(collectionStore: CollectionStore(defaults: defaults), libraryStore: library, playbackService: playback, settingsStore: settings)
+        // A large recompute returns to the run loop before its result is published.
+        XCTAssertTrue(vm.filteredItems.isEmpty)
+        vm.query = "Song 09999"; vm.recompute()
+        vm.query = "Song 00001"; vm.recompute()
+        for _ in 0..<100 where vm.filteredItems.map(\.displayName) != ["Song 00001"] { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(vm.filteredItems.map(\.displayName), ["Song 00001"])
+        vm.query = ""; vm.recompute()
+        for _ in 0..<100 where vm.filteredItems.count != 10_000 { try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertEqual(vm.filteredItems.count, 10_000)
+        XCTAssertEqual(vm.filteredItems.first?.displayName, "Song 00000")
+        XCTAssertEqual(vm.filteredItems.last?.displayName, "Song 09999")
+    }
+}
+
+final class SmartLibrarySearchTests: XCTestCase {
+    func testLocalizedPhrasesOnlyRecognizeActiveLanguage() {
+        let czech = ["with lyrics": "s textem", "without lyrics": "bez textu", "slow": "pomalé"]
+        let local = SmartLibrarySearch.parse("Alex G s textem", phrases: czech)
+        XCTAssertEqual(local.filters, ["with lyrics"])
+        XCTAssertEqual(local.text, "alex g")
+        let foreign = SmartLibrarySearch.parse("Alex G with lyrics", phrases: czech)
+        XCTAssertTrue(foreign.filters.isEmpty)
+        XCTAssertEqual(foreign.text, "alex g with lyrics")
+        XCTAssertTrue(SmartLibrarySearch.parse("slowdown", phrases: ["slow": "slow"]).filters.isEmpty)
+    }
+    func testTagsCombineWithTextAndRejectUnknownEstimates() {
+        let song = FileInfo(id: "/test/song.mp3", isDirectory: false, displayName: "Night Drive", author: "Artist", album: "Album", genre: "Indie Rock", musicDetails: ["bpm": "72", "danceability": "80", "vocals": "instrumental"])
+        let plan = SmartLibrarySearch.parse("indie danceable slow instrumental", phrases: Dictionary(uniqueKeysWithValues: SmartLibrarySearch.phrases.map { ($0, $0) }))
+        XCTAssertTrue(SmartLibrarySearch.shared.matches(song, plan: plan))
+        var unknown = song; unknown.musicDetails = nil
+        XCTAssertFalse(SmartLibrarySearch.shared.matches(unknown, plan: plan))
+        XCTAssertFalse(SmartLibrarySearch.shared.matches(song, plan: .init(text: "", filters: ["videos only"])))
+    }
+}
+
+private struct SmartSearchLyricsFixture: LyricsSearchRepository {
+    let texts: [String: String]
+    func loadLyrics(forMediaPath path: String) async throws -> String? { texts[path] }
+    func loadLyricsForSearch(forMediaPaths paths: [String]) async throws -> [String: String] { texts.filter { paths.contains($0.key) } }
+    func saveLyrics(_ lrc: String, forMediaPath path: String) async throws { }
+    func deleteLyrics(forMediaPath path: String) async throws { }
+}
+
+private actor RecoveringSmartSearchLyricsFixture: LyricsSearchRepository {
+    private var failing = false
+    private(set) var searchCount = 0
+    let path: String
+    init(path: String) { self.path = path }
+    func setFailing(_ value: Bool) { failing = value }
+    func loadLyrics(forMediaPath path: String) async throws -> String? { "Lyrics" }
+    func loadLyricsForSearch(forMediaPaths paths: [String]) async throws -> [String: String] {
+        searchCount += 1
+        if failing { throw MissingLyricsTestError.unavailable }
+        return [path: "Lyrics"]
+    }
+    func saveLyrics(_ lrc: String, forMediaPath path: String) async throws { }
+    func deleteLyrics(forMediaPath path: String) async throws { }
+}
+
+extension SmartLibrarySearchTests {
+    @MainActor func testTemporaryLyricsReadFailurePreservesSnapshotAndRetries() async {
+        let song = FileInfo(id: "/smart-test/retry.mp3", isDirectory: false, displayName: "Retry")
+        let index = SmartLibrarySearch()
+        let repository = RecoveringSmartSearchLyricsFixture(path: song.id)
+        let first = expectation(forNotification: .medioSmartSearchDidChange, object: index)
+        index.rebuild(songs: [song], repository: repository)
+        await fulfillment(of: [first], timeout: 3)
+        XCTAssertTrue(index.matches(song, plan: .init(text: "", filters: ["with lyrics"])))
+
+        await repository.setFailing(true)
+        let failed = expectation(forNotification: .medioSmartSearchDidChange, object: index)
+        index.rebuild(songs: [song], repository: repository)
+        await fulfillment(of: [failed], timeout: 3)
+        XCTAssertTrue(index.matches(song, plan: .init(text: "", filters: ["with lyrics"])))
+
+        await repository.setFailing(false)
+        let recovered = expectation(forNotification: .medioSmartSearchDidChange, object: index)
+        index.rebuild(songs: [song], repository: repository, refreshLyrics: false)
+        await fulfillment(of: [recovered], timeout: 3)
+        let count = await repository.searchCount
+        XCTAssertEqual(count, 3, "Failed reads must remain pending for a later rebuild")
+    }
+
+    @MainActor func testInactiveSearchDefersWorkUntilReactivated() async throws {
+        let song = FileInfo(id: "/smart-test/inactive.mp3", isDirectory: false, displayName: "Inactive")
+        let index = SmartLibrarySearch()
+        let repository = RecoveringSmartSearchLyricsFixture(path: song.id)
+        index.setActive(false)
+        index.rebuild(songs: [song], repository: repository)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        let inactiveCount = await repository.searchCount
+        XCTAssertEqual(inactiveCount, 0)
+        index.setActive(true)
+        let ready = expectation(forNotification: .medioSmartSearchDidChange, object: index)
+        index.rebuild(songs: [song], repository: repository, refreshLyrics: false)
+        await fulfillment(of: [ready], timeout: 3)
+        let activeCount = await repository.searchCount
+        XCTAssertEqual(activeCount, 1)
+        XCTAssertTrue(index.matches(song, plan: .init(text: "", filters: ["with lyrics"])))
+    }
+
+    @MainActor func testLyricsFiltersUseIndexedAvailabilityAndTextTogether() async {
+        let song = FileInfo(id: "/smart-test/lyrics.mp3", isDirectory: false, displayName: "Night", author: "Alex", album: "Album")
+        let other = FileInfo(id: "/smart-test/none.mp3", isDirectory: false, displayName: "Day", author: "Alex", album: "Album")
+        let index = SmartLibrarySearch()
+        let ready = expectation(forNotification: .medioSmartSearchDidChange, object: index)
+        let repository = SmartSearchLyricsFixture(texts: [song.id: "[00:00]Hello"])
+        index.rebuild(songs: [song, other], repository: repository)
+        // A tag update during initial indexing must not drop the pending lyrics scan.
+        index.rebuild(songs: [song, other], repository: repository, refreshLyrics: false)
+        await fulfillment(of: [ready], timeout: 3)
+        XCTAssertTrue(index.matches(song, plan: .init(text: "alex", filters: ["with lyrics"])))
+        XCTAssertFalse(index.matches(other, plan: .init(text: "alex", filters: ["with lyrics"])))
+        XCTAssertTrue(index.matches(other, plan: .init(text: "", filters: ["without lyrics"])))
+        XCTAssertFalse(index.matches(song, plan: .init(text: "", filters: ["without lyrics"])))
+    }
+    @MainActor func testTypingWaitsBeforeFiltering() async {
+        let library = LibraryStore()
+        library.librarySongs = [FileInfo(id: "/a.mp3", isDirectory: false, displayName: "Alpha", author: nil, album: nil), FileInfo(id: "/b.mp3", isDirectory: false, displayName: "Beta", author: nil, album: nil)]
+        let vm = LibraryViewModel(libraryStore: library, playbackService: InMemoryPlaybackService(store: PlaybackStore()))
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(vm.filteredSongs.count, 2)
+        vm.query = "b"; vm.query = "be"; vm.query = "beta"
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(vm.filteredSongs.count, 2, "Typing must not trigger immediate filtering")
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertEqual(vm.filteredSongs.map(\.displayName), ["Beta"])
+    }
+}
+
+extension VocalMixTests {
+    func testIdleCacheTrimmingKeepsTheActiveMixFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folders = ["a", "b", "c"].map { root.appendingPathComponent(String(repeating: $0, count: 64)) }
+        for folder in folders {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("vocals.caf")
+            XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data()))
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: 300 * 1_048_576)
+            try handle.close()
+        }
+        await VocalSeparator(directory: root).trimCache(keeping: folders[0], protected: [folders[1]])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folders[0].path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folders[1].path), "Preparing another song must not delete stems used by the player")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folders[2].path))
+    }
+}
+
+
+extension VocalMixTests {
+    func testChunkCheckpointSurvivesReloadAndRejectsTruncatedOrInvalidAudio() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let samples: [Float] = [0.2, -0.4, 0, 0.125, -0.5, 0.75]
+        try VocalChunkCheckpoint.save(samples, to: url)
+        XCTAssertEqual(VocalChunkCheckpoint.load(from: url, sampleCount: 6), samples)
+        XCTAssertNil(VocalChunkCheckpoint.load(from: url, sampleCount: 8))
+        try Data([0, 1, 2]).write(to: url)
+        XCTAssertNil(VocalChunkCheckpoint.load(from: url, sampleCount: 6))
+        XCTAssertThrowsError(try VocalChunkCheckpoint.save([.nan], to: url))
+    }
+    func testOnlyCompletedStemsAreReusableAndSourceChangesInvalidateCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.caf")
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let pcm = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 44_100))
+        pcm.frameLength = pcm.frameCapacity
+        for c in 0..<2 { for f in 0..<Int(pcm.frameLength) { pcm.floatChannelData![c][f] = 0 } }
+        func writeAudio(_ url: URL) throws {
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            try file.write(from: pcm)
+        }
+        try writeAudio(source)
+        let attributes = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        let identity = "\(source.path)|\(attributes.fileSize ?? 0)|\(attributes.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(VocalSeparator.revision)"
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let folder = root.appendingPathComponent(key, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stems = VocalStems(directory: folder)
+        try writeAudio(stems.vocals); try writeAudio(stems.music)
+        let separator = VocalSeparator(directory: root)
+        let incomplete = await separator.cachedStems(source: source)
+        XCTAssertNil(incomplete, "An interrupted output must never be installed in the player")
+        try Data().write(to: folder.appendingPathComponent("complete"))
+        let cached = await separator.cachedStems(source: source)
+        XCTAssertEqual(cached?.directory, folder)
+        let prepared = try await separator.prepare(source: source) { _, _ in XCTFail("Cached stems require no decoding or model inference") }
+        XCTAssertEqual(prepared.directory, folder)
+        let player = AudioPlaybackService()
+        await player.setQueue([MediaItem(id: source.path, title: "Cached", isVideo: false)], startAt: 0)
+        let mix = VocalMixController()
+        mix.vocalLevel = 0.3; mix.musicLevel = 0
+        mix.restoreCached(path: source.path, player: player, separator: separator)
+        for _ in 0..<80 where mix.preparedPath != source.path { try await Task.sleep(nanoseconds: 25_000_000) }
+        XCTAssertTrue(player.hasVocalMix(path: source.path))
+        XCTAssertEqual(mix.preparedPath, source.path)
+        XCTAssertFalse(mix.preparing, "Reconnecting a saved mix must not start separation")
+        let parameters = try XCTUnwrap(player.videoPlayer.currentItem?.audioMix?.inputParameters)
+        for (index, expected) in [Float(0.3), Float(0)].enumerated() {
+            var start: Float = -1, end: Float = -1; var range = CMTimeRange.zero
+            XCTAssertTrue(parameters[index].getVolumeRamp(for: .zero, startVolume: &start, endVolume: &end, timeRange: &range))
+            XCTAssertEqual(start, expected, accuracy: 0.001)
+        }
+        await player.pause()
+        try Data([1, 2, 3, 4]).write(to: source)
+        let changed = await separator.cachedStems(source: source)
+        XCTAssertNil(changed)
+    }
+}
+
+
+extension ModularPlayerTests {
+    func testFreePlacementKeepsGapsAndResizedControlsAcrossReload() {
+        withPreferences { defaults in
+            let layout = PlayerLayoutStore(preferences: defaults)
+            XCTAssertEqual(layout.tiles.first(where: { $0.control == .title })?.width, 3)
+            XCTAssertTrue(layout.place(PlayerControl.lyrics.id, column: 3, row: 12))
+            XCTAssertTrue(layout.resize(.seek, width: 2, height: 1))
+            layout.add(.vocals)
+            XCTAssertTrue(layout.resize(.vocals, width: 1, height: 2))
+            layout.remove(.artwork)
+            layout.finishEditing()
+            let restored = PlayerLayoutStore(preferences: defaults)
+            let lyricPosition = PlayerLayoutStore.placements(restored.tiles).first { $0.id == PlayerControl.lyrics.id }
+            XCTAssertEqual(lyricPosition?.column, 3); XCTAssertEqual(lyricPosition?.row, 12)
+            XCTAssertEqual(restored.tiles.first(where: { $0.control == .seek })?.width, 2)
+            XCTAssertEqual(restored.tiles.first(where: { $0.control == .vocals })?.height, 2)
+            XCTAssertEqual(restored.tiles.first(where: { $0.control == .title })?.row, 5, "Removal preserves empty cells instead of collapsing the layout")
+            XCTAssertFalse(layout.place(PlayerControl.playPause.id, column: 3, row: 0))
+            XCTAssertFalse(layout.resize(.seek, width: 1, height: 2))
+        }
+    }
+    func testFreePlacementSwapsOccupiedCellsAndRejectsOverlappingMultipleControls() {
+        withPreferences { defaults in
+            let layout = PlayerLayoutStore(preferences: defaults)
+            let initial = PlayerLayoutStore.placements(layout.tiles)
+            let previous = initial.first { $0.tile.control == .previous }!
+            let next = initial.first { $0.tile.control == .next }!
+            XCTAssertTrue(layout.place(PlayerControl.previous.id, column: next.column, row: next.row))
+            XCTAssertEqual(layout.tiles.first(where: { $0.control == .next })?.column, previous.column)
+            XCTAssertEqual(layout.tiles.first(where: { $0.control == .next })?.row, previous.row)
+            XCTAssertEqual(layout.tiles.first(where: { $0.control == .previous })?.column, next.column)
+            XCTAssertEqual(layout.tiles.first(where: { $0.control == .previous })?.row, next.row)
+
+            let occupied = PlayerLayoutStore.placements(layout.tiles)
+            let shuffle = occupied.first { $0.tile.control == .shuffle }!
+            let repeatMode = occupied.first { $0.tile.control == .repeatMode }!
+            XCTAssertEqual(shuffle.row, repeatMode.row)
+            XCTAssertEqual(shuffle.column + shuffle.tile.width, repeatMode.column,
+                           "The two-wide play control must collide with both adjacent controls")
+            let before = layout.tiles
+            XCTAssertFalse(layout.place(PlayerControl.playPause.id, column: shuffle.column, row: shuffle.row))
+            XCTAssertEqual(layout.tiles, before)
+            for width in 2...4 { XCTAssertTrue(layout.resize(.volume, width: width, height: 1)) }
+            XCTAssertTrue(layout.resize(.volume, width: 1, height: 2))
+        }
+    }
+}
+
+
+extension VocalMixTests {
+    func testCurrentSongIsPreparedBeforeUpcomingSongsWithoutDuplicates() {
+        XCTAssertEqual(VocalPreparationPlan.prioritizedPaths(current: "playing", queued: ["next", "playing", "next", "last"]), ["playing", "next", "last"])
+        XCTAssertEqual(VocalPreparationPlan.prioritizedPaths(current: nil, queued: ["next", "next"]), ["next"])
+    }
+}
+
+
+extension SmartLibrarySearchTests {
+    func testUnplayedSongsMatchLyricsTagsAndFilenames() {
+        let tagged = FileInfo(id: "/unplayed/001.mp3", isDirectory: false, displayName: "Night Drive", author: "Alex", album: "Blue")
+        let named = FileInfo(id: "/unplayed/002.mp3", isDirectory: false, displayName: "Morning", author: "Sam", album: nil)
+        let plain = FileInfo(id: "/unplayed/003.mp3", isDirectory: false, displayName: "Sunrise", author: nil, album: nil)
+        let absent = FileInfo(id: "/unplayed/004.mp3", isDirectory: false, displayName: "Silent", author: nil, album: nil)
+        let texts: [URL: String] = [
+            URL(fileURLWithPath: "/lyrics/imported.lrc"): "[ti:Night Drive]\n[ar:Alex]\n[al:Blue]\n[00:01]Driving home",
+            URL(fileURLWithPath: "/lyrics/Sam - Morning.lrc"): "[00:00]Good morning",
+            URL(fileURLWithPath: "/lyrics/Sunrise.txt"): "Here comes the sun"
+        ]
+        let result = FileLyricsRepository().matchSearchLyrics(songs: [tagged, named, plain, absent], textsByURL: texts)
+        XCTAssertEqual(Set(result.keys), Set([tagged.id, named.id, plain.id]))
+        XCTAssertEqual(result[named.id], texts[URL(fileURLWithPath: "/lyrics/Sam - Morning.lrc")])
+    }
+}
+
+extension ModularPlayerTests {
+    func testQueueAndLiveLyricsCanBeAddedAndPersisted() {
+        let suite = "player-lyrics-" + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let layout = PlayerLayoutStore(preferences: preferences)
+        layout.remove(.queue); layout.add(.queue); layout.add(.lyricsPreview)
+        let restored = PlayerLayoutStore(preferences: preferences)
+        XCTAssertTrue(restored.tiles.contains { $0.control == .queue })
+        let lyrics = restored.tiles.first { $0.control == .lyricsPreview }
+        XCTAssertEqual(lyrics?.width, 4); XCTAssertEqual(lyrics?.height, 2)
+    }
+}
+
+
+@MainActor final class PlayerOptionsRegressionTests: XCTestCase {
+    func testAppleWidgetExposesOnlySelectedTransportControls() {
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "medio.widget.transport")
+        defer { if let previous { defaults.set(previous, forKey: "medio.widget.transport") } else { defaults.removeObject(forKey: "medio.widget.transport") } }
+        let remote = MedioRemoteCommandsService()
+        defer { remote.disconnect() }
+        let store = PlaybackStore()
+        let service = InMemoryPlaybackService(store: store)
+        let item = MediaItem(id: "/widget-current.mp3", title: "Current", isVideo: false)
+        store.queue = [item, MediaItem(id: "/widget-next.mp3", title: "Next", isVideo: false)]
+        store.nowPlaying = item
+        store.playback = PlaybackState(durationMs: 180_000, queueIndex: 0)
+        defaults.set("seconds", forKey: "medio.widget.transport")
+        remote.connect(playbackService: service, playbackStore: store)
+        let center = MPRemoteCommandCenter.shared()
+        XCTAssertTrue(center.skipForwardCommand.isEnabled)
+        XCTAssertTrue(center.skipBackwardCommand.isEnabled)
+        XCTAssertFalse(center.nextTrackCommand.isEnabled)
+        XCTAssertEqual(center.skipForwardCommand.preferredIntervals, [15])
+        defaults.set("tracks", forKey: "medio.widget.transport")
+        remote.connect(playbackService: service, playbackStore: store)
+        XCTAssertTrue(center.nextTrackCommand.isEnabled)
+        XCTAssertTrue(center.previousTrackCommand.isEnabled)
+        XCTAssertFalse(center.skipForwardCommand.isEnabled)
+        XCTAssertFalse(center.skipBackwardCommand.isEnabled)
+    }
+    func testTranslatedLyricsCachePreservesLineIndicesAndLanguage() {
+        let source = [UUID().uuidString, "Second line"]
+        let key = LyricsTranslationState.cacheKey(lines: source, target: "de")
+        defer {
+            if let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent("Medio/LyricsTranslations/" + key + ".json"))
+            }
+        }
+        let state = LyricsTranslationState()
+        XCTAssertFalse(state.load(key: key))
+        state.lines = [0: "Erste Zeile", 1: "Zweite Zeile"]; state.save()
+        let restored = LyricsTranslationState()
+        XCTAssertTrue(restored.load(key: key))
+        XCTAssertEqual(restored.lines[1], "Zweite Zeile")
+        XCTAssertNotEqual(key, LyricsTranslationState.cacheKey(lines: source, target: "fr"))
+        XCTAssertNotEqual(key, LyricsTranslationState.cacheKey(lines: ["Changed line"], target: "de"))
+    }
+}
+
+
+extension PlayerOptionsRegressionTests {
+    func testLyricsTranslationPreservesTimingIndicesAndSkipsSameLanguage() {
+        let source = ["When the morning comes we will sing together", "⟪pause:2000⟫", "The sun is shining and the birds are singing", " "]
+        let requests = LyricsTranslationState.translatableLines(source)
+        XCTAssertEqual(requests.map(\.index), [0, 2])
+        XCTAssertEqual(LyricsTranslationState.passthrough(lines: source, target: "en"), [0: source[0], 2: source[2]])
+        XCTAssertNil(LyricsTranslationState.passthrough(lines: source, target: "de"))
+    }
+}
+
+
+// Library state and refresh regression coverage. Safe to append to MedioTests.swift.
+private enum LibraryRegressionSourceError: Error {
+    case unreadable
+}
+
+private actor LibraryRegressionScanGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}
+
+private final class LibraryRegressionDataSource: MediaLibraryDataSource, @unchecked Sendable {
+    let cachedItems: [FileInfo]?
+    let outcomes: [Result<[FileInfo], LibraryRegressionSourceError>]
+    let scanGate: LibraryRegressionScanGate?
+    let scanStarted: XCTestExpectation?
+    let cacheGate: DispatchSemaphore?
+    let cacheStarted: XCTestExpectation?
+    private let lock = NSLock()
+    private var scans = 0
+
+    init(
+        cachedItems: [FileInfo]? = nil,
+        outcomes: [Result<[FileInfo], LibraryRegressionSourceError>],
+        scanGate: LibraryRegressionScanGate? = nil,
+        scanStarted: XCTestExpectation? = nil,
+        cacheGate: DispatchSemaphore? = nil,
+        cacheStarted: XCTestExpectation? = nil
+    ) {
+        precondition(!outcomes.isEmpty)
+        self.cachedItems = cachedItems
+        self.outcomes = outcomes
+        self.scanGate = scanGate
+        self.scanStarted = scanStarted
+        self.cacheGate = cacheGate
+        self.cacheStarted = cacheStarted
+    }
+
+    var scanCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return scans
+    }
+
+    func loadCachedItems() -> [FileInfo]? {
+        cacheStarted?.fulfill()
+        cacheGate?.wait()
+        return cachedItems
+    }
+
+    private func nextOutcome() -> Result<[FileInfo], LibraryRegressionSourceError> {
+        lock.lock()
+        defer { lock.unlock() }
+        let index = min(scans, outcomes.count - 1)
+        scans += 1
+        return outcomes[index]
+    }
+
+    func scanAndCacheItems() async throws -> [FileInfo] {
+        let outcome = nextOutcome()
+        scanStarted?.fulfill()
+        if let scanGate { await scanGate.wait() }
+        return try outcome.get()
+    }
+}
+
+@MainActor
+final class LibraryRefreshStateRegressionTests: XCTestCase {
+    private func song(_ title: String) throws -> FileInfo {
+        let documents = try XCTUnwrap(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
+        return FileInfo(
+            id: documents.appendingPathComponent("Regression-\(title)-\(UUID().uuidString).mp3").path,
+            isDirectory: false,
+            displayName: title,
+            author: "Regression Artist",
+            album: "Regression Album"
+        )
+    }
+
+    func testCachedEmptySnapshotWaitsForVerificationBeforeReportingEmpty() async {
+        let source = LibraryRegressionDataSource(cachedItems: [], outcomes: [.success([])])
+        let scan = ScanLibraryUseCase(dataSource: source)
+        let store = LibraryStore()
+        XCTAssertEqual(store.loadState, .loading)
+        XCTAssertFalse(store.hasLoadedSnapshot)
+
+        await store.loadOnLaunch(dataSource: source, scanUseCase: scan)
+
+        XCTAssertEqual(source.scanCount, 0)
+        XCTAssertTrue(store.hasLoadedSnapshot)
+        XCTAssertTrue(store.loadedCachedSnapshotOnLaunch)
+        XCTAssertEqual(store.loadState, .loading)
+        XCTAssertFalse(store.isLoading)
+
+        await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 3_600)
+
+        XCTAssertEqual(source.scanCount, 1)
+        XCTAssertEqual(store.loadState, .empty)
+        XCTAssertFalse(store.loadedCachedSnapshotOnLaunch)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.loadingProgress)
+    }
+
+    func testFailedUpdateRetainsCachedRowsAndOffersFailureState() async throws {
+        let cached = try song("Cached")
+        let started = expectation(description: "Update started with cached rows available")
+        let gate = LibraryRegressionScanGate()
+        let source = LibraryRegressionDataSource(cachedItems: [cached], outcomes: [.failure(.unreadable)], scanGate: gate, scanStarted: started)
+        let scan = ScanLibraryUseCase(dataSource: source)
+        let store = LibraryStore()
+        await store.loadOnLaunch(dataSource: source, scanUseCase: scan)
+        let update = Task { await store.refresh(scanUseCase: scan) }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(store.loadState, .updating)
+        XCTAssertTrue(store.isLoading)
+        XCTAssertEqual(store.homeItems.map(\.id), [cached.id])
+        await gate.open()
+        await update.value
+
+        XCTAssertEqual(store.homeItems.map(\.id), [cached.id])
+        XCTAssertEqual(store.librarySongs.map(\.id), [cached.id])
+        XCTAssertTrue(store.hasLoadedSnapshot)
+        XCTAssertEqual(store.loadState, .failed)
+        XCTAssertNotNil(store.lastStorageScanError)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.loadingProgress)
+    }
+
+    func testConcurrentLifecycleRefreshesWaitForOneSharedScan() async throws {
+        let fresh = try song("Fresh")
+        let started = expectation(description: "Underlying scan started")
+        let secondStarted = expectation(description: "Second lifecycle refresh started")
+        let gate = LibraryRegressionScanGate()
+        let source = LibraryRegressionDataSource(outcomes: [.success([fresh])], scanGate: gate, scanStarted: started)
+        let scan = ScanLibraryUseCase(dataSource: source)
+        let store = LibraryStore()
+        let first = Task { await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 60) }
+        await fulfillment(of: [started], timeout: 2)
+        var secondFinished = false
+        let second = Task {
+            secondStarted.fulfill()
+            await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 60)
+            secondFinished = true
+        }
+        await fulfillment(of: [secondStarted], timeout: 2)
+        XCTAssertFalse(secondFinished, "A coalesced caller must await completion, not return while data is still loading")
+        XCTAssertTrue(store.isLoading)
+        XCTAssertEqual(source.scanCount, 1)
+
+        await gate.open()
+        await first.value
+        await second.value
+
+        XCTAssertTrue(secondFinished)
+        XCTAssertEqual(source.scanCount, 1)
+        XCTAssertEqual(store.homeItems.map(\.id), [fresh.id])
+        XCTAssertEqual(store.loadState, .ready)
+        XCTAssertFalse(store.isLoading)
+    }
+
+    func testSuccessfulLifecycleRefreshIsThrottledButZeroIntervalForcesVerification() async throws {
+        let fresh = try song("Fresh")
+        let source = LibraryRegressionDataSource(outcomes: [.success([fresh])])
+        let scan = ScanLibraryUseCase(dataSource: source)
+        let store = LibraryStore()
+
+        await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 3_600)
+        await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 3_600)
+        XCTAssertEqual(source.scanCount, 1)
+
+        await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 0)
+        XCTAssertEqual(source.scanCount, 2)
+        XCTAssertEqual(store.loadState, .ready)
+    }
+
+    func testFailureBypassesRecentSuccessThrottleOnNextLifecycleRefresh() async throws {
+        let fresh = try song("Recovered")
+        let source = LibraryRegressionDataSource(outcomes: [.success([fresh]), .failure(.unreadable), .success([fresh])])
+        let scan = ScanLibraryUseCase(dataSource: source)
+        let store = LibraryStore()
+        await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 3_600)
+        await store.refresh(scanUseCase: scan)
+        XCTAssertEqual(store.loadState, .failed)
+        XCTAssertEqual(source.scanCount, 2)
+        XCTAssertEqual(store.homeItems.map(\.id), [fresh.id])
+
+        await store.refreshIfNeeded(scanUseCase: scan, minimumInterval: 3_600)
+
+        XCTAssertEqual(source.scanCount, 3)
+        XCTAssertEqual(store.loadState, .ready)
+        XCTAssertNil(store.lastStorageScanError)
+        XCTAssertFalse(store.isLoading)
+    }
+
+    func testDelayedLaunchCacheCannotOverwriteNewerRefresh() async throws {
+        let cached = try song("Stale Cache")
+        let fresh = try song("Current")
+        let cacheStarted = expectation(description: "Cache read started")
+        let cacheGate = DispatchSemaphore(value: 0)
+        defer { cacheGate.signal() }
+        let launchSource = LibraryRegressionDataSource(cachedItems: [cached], outcomes: [.success([cached])], cacheGate: cacheGate, cacheStarted: cacheStarted)
+        let freshSource = LibraryRegressionDataSource(outcomes: [.success([fresh])])
+        let store = LibraryStore()
+        let launch = Task { await store.loadOnLaunch(dataSource: launchSource, scanUseCase: ScanLibraryUseCase(dataSource: launchSource)) }
+        await fulfillment(of: [cacheStarted], timeout: 2)
+        XCTAssertTrue(store.isLoading)
+        XCTAssertEqual(store.loadState, .loading)
+        XCTAssertFalse(store.hasLoadedSnapshot)
+
+        await store.refresh(scanUseCase: ScanLibraryUseCase(dataSource: freshSource))
+        cacheGate.signal()
+        await launch.value
+
+        XCTAssertEqual(store.homeItems.map(\.id), [fresh.id])
+        XCTAssertEqual(store.librarySongs.map(\.id), [fresh.id])
+        XCTAssertEqual(store.loadState, .ready)
+        XCTAssertTrue(store.hasLoadedSnapshot)
+        XCTAssertFalse(store.loadedCachedSnapshotOnLaunch)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.loadingProgress)
+    }
+
+    func testInitialScanFailureIsFailedRatherThanEmpty() async {
+        let source = LibraryRegressionDataSource(outcomes: [.failure(.unreadable)])
+        let store = LibraryStore()
+        await store.loadOnLaunch(dataSource: source, scanUseCase: ScanLibraryUseCase(dataSource: source))
+
+        XCTAssertEqual(store.loadState, .failed)
+        XCTAssertFalse(store.hasLoadedSnapshot)
+        XCTAssertTrue(store.homeItems.isEmpty)
+        XCTAssertNotNil(store.lastStorageScanError)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.loadingProgress)
+    }
+}
+
+
+@MainActor
+final class NativeNowPlayingRegressionTests: XCTestCase {
+    private var song: MediaItem {
+        MediaItem(id: "/library/current.mp3", title: "Current Song", artist: "Artist", album: "Album", genre: "Jazz", isVideo: false)
+    }
+
+    private func snapshot(positionMs: Int = 10_000, playing: Bool = true, rate: Double = 1) -> NativeNowPlayingSnapshot {
+        NativeNowPlayingSnapshot(item: song,
+            playback: PlaybackState(isPlaying: playing, positionMs: positionMs, durationMs: 180_000, queueIndex: 0),
+            queueCount: 2, playbackRate: rate)
+    }
+
+    func testNativeAudioMetadataContainsSystemClockAndZeroBasedQueue() {
+        let playback = PlaybackState(isPlaying: true, positionMs: 13_250, durationMs: 180_000, queueIndex: 1)
+        let info = NativeNowPlayingMetadata.makeInfo(item: song, playback: playback, queueCount: 3, playbackRate: 1.25)
+        XCTAssertEqual(info[MPMediaItemPropertyTitle] as? String, "Current Song")
+        XCTAssertEqual(info[MPMediaItemPropertyArtist] as? String, "Artist")
+        XCTAssertEqual(info[MPMediaItemPropertyAlbumTitle] as? String, "Album")
+        XCTAssertEqual(info[MPMediaItemPropertyGenre] as? String, "Jazz")
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyMediaType] as? UInt, MPNowPlayingInfoMediaType.audio.rawValue)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyIsLiveStream] as? Bool, false)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyDefaultPlaybackRate] as? Double, 1)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.25)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 13.25)
+        XCTAssertEqual(info[MPMediaItemPropertyPlaybackDuration] as? Double, 180)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackQueueIndex] as? Int, 1)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackQueueCount] as? Int, 3)
+    }
+
+    func testNativeVideoMetadataKeepsPauseAndUnknownDurationAccurate() {
+        let video = MediaItem(id: "/library/movie.mp4", title: "Movie", isVideo: true)
+        let info = NativeNowPlayingMetadata.makeInfo(item: video,
+            playback: PlaybackState(positionMs: -500, durationMs: nil, queueIndex: 8), queueCount: 1)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyMediaType] as? UInt, MPNowPlayingInfoMediaType.video.rawValue)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 0)
+        XCTAssertNil(info[MPMediaItemPropertyPlaybackDuration], "Unknown duration must not make a local file appear to have zero length")
+        XCTAssertNil(info[MPNowPlayingInfoPropertyPlaybackQueueIndex], "An invalid queue position must never reach system UI")
+    }
+
+    func testNativeMetadataClampsInvalidTimingAndRate() {
+        let info = NativeNowPlayingMetadata.makeInfo(item: song,
+            playback: PlaybackState(isPlaying: true, positionMs: 500_000, durationMs: 180_000),
+            queueCount: 0, playbackRate: .nan)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 180)
+        XCTAssertEqual(info[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        XCTAssertNil(info[MPNowPlayingInfoPropertyPlaybackQueueCount])
+        let invalidDuration = NativeNowPlayingMetadata.makeInfo(item: song,
+            playback: PlaybackState(durationMs: -1), queueCount: -1)
+        XCTAssertNil(invalidDuration[MPMediaItemPropertyPlaybackDuration])
+    }
+
+    func testSmoothPlaybackUsesSystemClockAcrossOldFiveSecondBoundary() {
+        let previous = snapshot(positionMs: 14_950)
+        XCTAssertFalse(NativeNowPlayingUpdatePolicy.shouldPublish(previous: previous,
+            current: snapshot(positionMs: 15_050), elapsed: 0.1))
+        XCTAssertFalse(NativeNowPlayingUpdatePolicy.shouldPublish(previous: previous,
+            current: snapshot(positionMs: 19_900), elapsed: 5), "Small timing jitter must not generate metadata traffic")
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: previous,
+            current: snapshot(positionMs: 44_950), elapsed: 30), "Long playback still receives a bounded drift correction")
+    }
+
+    func testSeekWithinSameFiveSecondBucketPublishesImmediately() {
+        let previous = snapshot(positionMs: 10_000)
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: previous,
+            current: snapshot(positionMs: 12_000), elapsed: 0.1))
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: previous,
+            current: snapshot(positionMs: 8_000), elapsed: 0.1))
+        let paused = snapshot(positionMs: 10_000, playing: false, rate: 0)
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: paused,
+            current: snapshot(positionMs: 10_001, playing: false, rate: 0), elapsed: 0.1), "Even short paused scrubs must reach the system")
+    }
+
+    func testRateChangesAndQueueEditsPublishWhileFastPlaybackDoesNotPoll() {
+        let normal = snapshot()
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: normal,
+            current: snapshot(rate: 2), elapsed: 0))
+        XCTAssertFalse(NativeNowPlayingUpdatePolicy.shouldPublish(previous: snapshot(rate: 2),
+            current: snapshot(positionMs: 10_200, rate: 2), elapsed: 0.1))
+        let queueEdit = NativeNowPlayingSnapshot(item: song, playback: normal.playback, queueCount: 3)
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: normal, current: queueEdit, elapsed: 0))
+        let cleared = NativeNowPlayingSnapshot(item: nil, playback: PlaybackState(), queueCount: 0)
+        XCTAssertTrue(NativeNowPlayingUpdatePolicy.shouldPublish(previous: normal, current: cleared, elapsed: 0))
+        XCTAssertFalse(NativeNowPlayingUpdatePolicy.shouldPublish(previous: cleared, current: cleared, elapsed: 40))
+    }
+
+    func testRemoteScrubbingRejectsNonfiniteAndOverflowPositions() {
+        for value in [Double.nan, .infinity, -.infinity, -0.001, Double.greatestFiniteMagnitude, Double(Int.max)] {
+            XCTAssertNil(NativeNowPlayingMetadata.seekPositionMs(seconds: value, durationMs: nil))
+        }
+        XCTAssertEqual(NativeNowPlayingMetadata.seekPositionMs(seconds: 1.25, durationMs: nil), 1_250)
+        XCTAssertEqual(NativeNowPlayingMetadata.seekPositionMs(seconds: 42.5, durationMs: 30_000), 30_000)
+        XCTAssertEqual(NativeNowPlayingMetadata.seekPositionMs(seconds: 0, durationMs: nil), 0)
+        XCTAssertEqual(NativeNowPlayingMetadata.seekPositionMs(seconds: 1.25, durationMs: -1), 1_250)
+    }
+
+    func testRemoteAvailabilityFollowsContentSeekabilityAndQueueBoundary() {
+        let empty = NativeRemoteCommandAvailability(item: nil, playback: PlaybackState(), queueCount: 0)
+        XCTAssertFalse(empty.hasItem)
+        XCTAssertFalse(empty.canSeek)
+        XCTAssertFalse(empty.canSkipNext)
+        let unknownDuration = NativeRemoteCommandAvailability(item: song, playback: PlaybackState(), queueCount: 1)
+        XCTAssertTrue(unknownDuration.hasItem)
+        XCTAssertFalse(unknownDuration.canSeek)
+        XCTAssertFalse(unknownDuration.canSkipNext)
+        var playback = PlaybackState(durationMs: 180_000, queueIndex: 0)
+        let first = NativeRemoteCommandAvailability(item: song, playback: playback, queueCount: 2)
+        XCTAssertTrue(first.canSeek)
+        XCTAssertTrue(first.canSkipNext)
+        playback.queueIndex = 1
+        XCTAssertFalse(NativeRemoteCommandAvailability(item: song, playback: playback, queueCount: 2).canSkipNext)
+        playback.repeatMode = .all
+        XCTAssertTrue(NativeRemoteCommandAvailability(item: song, playback: playback, queueCount: 2).canSkipNext)
+        playback.repeatMode = .off
+        XCTAssertFalse(NativeRemoteCommandAvailability(item: song, playback: playback, queueCount: Int.min).canSkipNext)
+    }
+}
+
+
+// Query state regression coverage. Safe to append to MedioTests.swift.
+
+private enum SearchStateControlledLyricsError: Error { case unavailable }
+
+private actor SearchStateControlledLyricsRepository: LyricsSearchRepository {
+    private let started: XCTestExpectation
+    private var pending: [CheckedContinuation<[String: String], Error>] = []
+
+    init(started: XCTestExpectation) { self.started = started }
+    func loadLyrics(forMediaPath path: String) async throws -> String? { nil }
+    func saveLyrics(_ lrc: String, forMediaPath path: String) async throws {}
+    func deleteLyrics(forMediaPath path: String) async throws {}
+
+    func loadLyricsForSearch(forMediaPaths paths: [String]) async throws -> [String: String] {
+        started.fulfill()
+        return try await withCheckedThrowingContinuation { pending.append($0) }
+    }
+
+    func finishAll(_ result: Result<[String: String], SearchStateControlledLyricsError>) {
+        let requests = pending
+        pending.removeAll()
+        for request in requests {
+            switch result {
+            case .success(let value): request.resume(returning: value)
+            case .failure(let error): request.resume(throwing: error)
+            }
+        }
+    }
+}
+
+@MainActor
+final class SearchLoadingStateRegressionTests: XCTestCase {
+    private struct Fixture {
+        let suite: String
+        let defaults: UserDefaults
+        let library: LibraryStore
+        let songs: [FileInfo]
+        let settings: SettingsStore
+        let playback: InMemoryPlaybackService
+    }
+
+    private func makeFixture() throws -> Fixture {
+        let suite = "MedioTests.searchLoadingState." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let prefix = "/library/query-state-" + UUID().uuidString
+        let songs = [
+            FileInfo(id: prefix + "/alpha.mp3", isDirectory: false, displayName: "Alpha", author: "Test Artist", album: "Test Album"),
+            FileInfo(id: prefix + "/beta.mp3", isDirectory: false, displayName: "Beta", author: "Test Artist", album: "Test Album")
+        ]
+        let library = LibraryStore()
+        library.allItems = songs
+        library.homeItems = songs
+        library.librarySongs = songs
+        library.albums = [ShadowAlbum(name: "Test Album", songs: songs)]
+        library.artists = [ShadowArtist(name: "Test Artist", songs: songs)]
+        let settings = SettingsStore(defaults: defaults)
+        settings.priorityFoldersCount = 0
+        settings.homeSortBy = .name
+        settings.homeSortAscending = true
+        return Fixture(suite: suite, defaults: defaults, library: library, songs: songs, settings: settings, playback: InMemoryPlaybackService(store: PlaybackStore()))
+    }
+
+    private func waitForState(
+        _ description: String,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("Timed out waiting for \(description)", file: file, line: line)
+    }
+
+    func testHomeMarksFilteringImmediatelyAndRestoresRowsAfterClearingUnmatchedQuery() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let vm = HomeViewModel(collectionStore: CollectionStore(defaults: fixture.defaults), libraryStore: fixture.library, playbackService: fixture.playback, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("populated home") { !vm.isFiltering && Set(vm.filteredItems.map(\.id)) == expected }
+
+        vm.query = "unmatched-" + UUID().uuidString
+        XCTAssertTrue(vm.isFiltering, "Loading must be visible synchronously, before the query debounce fires")
+        XCTAssertEqual(Set(vm.filteredItems.map(\.id)), expected, "Keep existing rows while waiting for the new query")
+        try await waitForState("settled unmatched home query") { !vm.isFiltering && vm.filteredItems.isEmpty }
+
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering, "Clearing an unmatched query must not show a false empty-library state")
+        XCTAssertTrue(vm.filteredItems.isEmpty)
+        try await waitForState("restored home rows") { !vm.isFiltering && Set(vm.filteredItems.map(\.id)) == expected }
+        XCTAssertFalse(vm.isFiltering, "The loading state must settle after the final result")
+    }
+
+    func testLibraryMarksFilteringImmediatelyAndRestoresAllSectionsAfterClearingQuery() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let vm = LibraryViewModel(libraryStore: fixture.library, playbackService: fixture.playback, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("populated library") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+
+        vm.query = "unmatched-" + UUID().uuidString
+        XCTAssertTrue(vm.isFiltering)
+        XCTAssertEqual(Set(vm.filteredSongs.map(\.id)), expected)
+        try await waitForState("settled unmatched library query") {
+            !vm.isFiltering && vm.filteredSongs.isEmpty && vm.filteredAlbums.isEmpty && vm.filteredArtists.isEmpty
+        }
+
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering, "The debounce interval is still a pending search, not an empty library")
+        try await waitForState("restored library sections") {
+            !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected
+                && vm.filteredAlbums.map(\.name) == ["Test Album"] && vm.filteredArtists.map(\.name) == ["Test Artist"]
+        }
+        XCTAssertFalse(vm.isFiltering)
+    }
+
+    func testSearchClearingUnmatchedQueryAndLyricsOnlyMatchBothSettle() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let lyrics = StubLyricsRepository(lyricsByPath: [fixture.songs[0].id: "[00:00.00]A luminous chorus appears"])
+        let vm = SearchSongsViewModel(libraryStore: fixture.library, playbackService: fixture.playback, lyricsRepository: lyrics, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("populated search") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+
+        vm.query = "unmatched-" + UUID().uuidString
+        XCTAssertTrue(vm.isFiltering)
+        XCTAssertEqual(Set(vm.filteredSongs.map(\.id)), expected)
+        try await waitForState("settled unmatched search") {
+            !vm.isFiltering && vm.filteredSongs.isEmpty && vm.filteredAlbums.isEmpty && vm.filteredArtists.isEmpty
+        }
+
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering, "Clearing an unsuccessful query must immediately enter a pending state")
+        try await waitForState("restored search rows") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+
+        vm.query = "luminous"
+        XCTAssertTrue(vm.isFiltering)
+        try await waitForState("lyrics-only search and song filtering completion") {
+            !vm.isFiltering && vm.filteredSongs.map(\.id) == [fixture.songs[0].id]
+                && vm.lyricMatches[fixture.songs[0].id]?.query == "luminous"
+        }
+
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering)
+        try await waitForState("restored rows after lyrics-only search") {
+            !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected && vm.lyricMatches.isEmpty
+        }
+        XCTAssertFalse(vm.isFiltering, "Metadata and lyric song filtering flags must both finish")
+    }
+
+    func testRapidSearchQueryChangesCannotLeaveFilteringStuck() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let vm = SearchSongsViewModel(libraryStore: fixture.library, playbackService: fixture.playback, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("initial search rows") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+
+        vm.query = "alpha"
+        XCTAssertTrue(vm.isFiltering)
+        vm.query = "unmatched-" + UUID().uuidString
+        XCTAssertTrue(vm.isFiltering)
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering)
+
+        try await waitForState("latest query after rapid edits") {
+            !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected
+        }
+        XCTAssertEqual(vm.query, "")
+        XCTAssertFalse(vm.isFiltering)
+    }
+    func testSearchRemainsLoadingUntilDelayedLyricsMatchingFinishes() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let started = expectation(description: "Lyrics search started")
+        started.assertForOverFulfill = false
+        let repository = SearchStateControlledLyricsRepository(started: started)
+        let vm = SearchSongsViewModel(libraryStore: fixture.library, playbackService: fixture.playback, lyricsRepository: repository, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("initial rows before delayed lyrics") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+
+        vm.query = "luminous"
+        XCTAssertTrue(vm.isFiltering)
+        await fulfillment(of: [started], timeout: 2)
+        try await waitForState("metadata search completing without a text match") { vm.filteredSongs.isEmpty }
+        XCTAssertTrue(vm.isFiltering, "No Matching Files must wait for the outstanding lyrics search")
+
+        await repository.finishAll(.success([fixture.songs[0].id: "[00:00.00]A luminous chorus appears"]))
+        try await waitForState("delayed lyric match and aggregate loading completion") {
+            !vm.isFiltering && vm.filteredSongs.map(\.id) == [fixture.songs[0].id]
+                && vm.lyricMatches[fixture.songs[0].id]?.query == "luminous"
+        }
+    }
+
+    func testCancelledOldLyricsCompletionCannotClearNewQueryPendingState() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let started = expectation(description: "Old lyrics search started")
+        started.assertForOverFulfill = false
+        let repository = SearchStateControlledLyricsRepository(started: started)
+        let vm = SearchSongsViewModel(libraryStore: fixture.library, playbackService: fixture.playback, lyricsRepository: repository, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("initial rows before cancelled lyrics") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+        vm.query = "abandoned-query"
+        await fulfillment(of: [started], timeout: 2)
+        try await waitForState("old query metadata clearing") { vm.filteredSongs.isEmpty }
+
+        var falseEmptyTransitions = 0
+        let observation = vm.$isFiltering.dropFirst().sink { filtering in
+            if !filtering && vm.query.isEmpty && vm.filteredSongs.isEmpty { falseEmptyTransitions += 1 }
+        }
+        defer { observation.cancel() }
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering)
+        await repository.finishAll(.success([:]))
+        try await waitForState("latest query after the old lyric request finishes") {
+            !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected
+        }
+        XCTAssertEqual(falseEmptyTransitions, 0, "Old request cancellation must not expose a false empty library during the new debounce window")
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+    }
+
+    func testLyricsLoadFailureClearsAggregateFilteringState() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suite) }
+        let started = expectation(description: "Failing lyrics search started")
+        started.assertForOverFulfill = false
+        let repository = SearchStateControlledLyricsRepository(started: started)
+        let vm = SearchSongsViewModel(libraryStore: fixture.library, playbackService: fixture.playback, lyricsRepository: repository, settingsStore: fixture.settings)
+        let expected = Set(fixture.songs.map(\.id))
+        try await waitForState("initial rows before failed lyrics") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+        vm.query = "unmatched-query"
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertTrue(vm.isFiltering)
+        await repository.finishAll(.failure(.unavailable))
+        try await waitForState("search settled after lyrics failure") { !vm.isFiltering && vm.filteredSongs.isEmpty }
+
+        vm.query = ""
+        XCTAssertTrue(vm.isFiltering)
+        try await waitForState("restored rows after lyrics failure") { !vm.isFiltering && Set(vm.filteredSongs.map(\.id)) == expected }
+    }
+
+}
+
+// Scope, ranking, and saved lyric-content search share the same contract across entry points.
+private actor ScopedSearchLyricsFixture: LyricsSearchRepository {
+    private var texts: [String: String]
+    init(texts: [String: String] = [:]) { self.texts = texts }
+    func loadLyrics(forMediaPath path: String) async throws -> String? { texts[path] }
+    func loadLyricsForSearch(forMediaPaths paths: [String]) async throws -> [String: String] {
+        let requested = Set(paths)
+        return texts.filter { requested.contains($0.key) }
+    }
+    func saveLyrics(_ lrc: String, forMediaPath path: String) async throws { texts[path] = lrc }
+    func deleteLyrics(forMediaPath path: String) async throws { texts.removeValue(forKey: path) }
+}
+
+@MainActor
+final class ScopedSearchRegressionTests: XCTestCase {
+    private func waitUntil(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ predicate: @MainActor () -> Bool
+    ) async throws {
+        for _ in 0..<200 {
+            if predicate() { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("Scoped search did not settle", file: file, line: line)
+    }
+
+    private func makeLibrary(_ songs: [FileInfo]) -> LibraryStore {
+        let library = LibraryStore()
+        library.librarySongs = songs
+        library.albums = Dictionary(grouping: songs, by: { $0.album ?? "Unknown Album" })
+            .map { ShadowAlbum(name: $0.key, songs: $0.value) }
+        library.artists = Dictionary(grouping: songs, by: { $0.author ?? "Unknown Artist" })
+            .map { ShadowArtist(name: $0.key, songs: $0.value) }
+        return library
+    }
+
+    func testGlobalSearchRanksDirectTitlesAndOnlyPlaysVisibleSongScope() async throws {
+        let indirect = FileInfo(id: "/scope/indirect.mp3", isDirectory: false, displayName: "Another Song", author: "Violet", album: "Collection")
+        let direct = FileInfo(id: "/scope/direct.mp3", isDirectory: false, displayName: "Violet", author: "Other Artist", album: "Violet")
+        let library = makeLibrary([indirect, direct])
+        let playback = PlaybackStore()
+        let vm = SearchSongsViewModel(libraryStore: library, playbackService: InMemoryPlaybackService(store: playback))
+        vm.query = "violet"
+        vm.recompute()
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.count == 2 }
+        XCTAssertEqual(vm.visibleSongs.map(\.id), [direct.id, indirect.id])
+        XCTAssertNil(vm.songMatchReason(direct))
+        XCTAssertEqual(vm.songMatchReason(indirect), String(localized: "Artist") + ": Violet")
+        XCTAssertEqual(vm.visibleAlbums.first?.name, "Violet")
+        XCTAssertEqual(vm.albumMatchReason(ShadowAlbum(name: "Collection", songs: [indirect])), String(localized: "Includes matching songs"))
+
+        vm.scope = .artists
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.isEmpty && !vm.visibleArtists.isEmpty }
+        await vm.playSong(direct)
+        XCTAssertTrue(playback.queue.isEmpty, "An artist-only search must not play hidden song matches")
+
+        vm.scope = .songs
+        vm.sort = .title
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.first?.id == indirect.id }
+        await vm.playSong(direct)
+        XCTAssertEqual(playback.queue.map(\.id), [indirect.id, direct.id])
+        XCTAssertEqual(playback.nowPlaying?.id, direct.id)
+    }
+
+    func testExplicitFiltersKeepDirectCollectionNameMatchesWithIncompleteSongTags() {
+        let slow = FileInfo(id: "/scope/collections/slow.mp3", isDirectory: false, displayName: "First Track", musicDetails: ["bpm": "72"])
+        let fast = FileInfo(id: "/scope/collections/fast.mp3", isDirectory: false, displayName: "Night Drive", musicDetails: ["bpm": "120"])
+        let plan = SmartLibrarySearch.shared.plan("Night Drive", filters: ["slow"])
+        XCTAssertTrue(SearchMatch.album(ShadowAlbum(name: "Night Drive", songs: [slow]), plan: plan))
+        XCTAssertTrue(SearchMatch.artist(ShadowArtist(name: "Night Drive", songs: [slow]), plan: plan))
+        XCTAssertFalse(SearchMatch.album(ShadowAlbum(name: "Night Drive", songs: [fast]), plan: plan))
+        XCTAssertFalse(SearchMatch.album(ShadowAlbum(name: "Other Album", songs: [slow, fast]), plan: plan), "An indirect title match and the filter must refer to the same song")
+        XCTAssertFalse(SearchMatch.artist(ShadowArtist(name: "Other Artist", songs: [slow, fast]), plan: plan))
+    }
+
+    func testTypedFilterWordsRemainLiteralAcrossSearchAndCollections() async throws {
+        let named = FileInfo(id: "/scope/literal/slow.mp3", isDirectory: false, displayName: "Slow", author: "Artist", album: "Slow")
+        let lowTempo = FileInfo(id: "/scope/literal/tempo.mp3", isDirectory: false, displayName: "Night Drive", author: "Artist", album: "Collection", musicDetails: ["bpm": "72"])
+        let library = makeLibrary([named, lowTempo])
+        let playback = InMemoryPlaybackService(store: PlaybackStore())
+        let global = SearchSongsViewModel(libraryStore: library, playbackService: playback)
+        global.query = "slow"
+        global.recompute()
+        try await waitUntil { !global.isFiltering && global.visibleSongs.map(\.id) == [named.id] }
+        XCTAssertTrue(global.selectedFilters.isEmpty)
+        XCTAssertEqual(global.visibleAlbums.map(\.name), ["Slow"])
+        let album = AlbumViewModel(name: "Slow", libraryStore: library, playbackService: playback)
+        album.query = "slow"; album.recompute()
+        XCTAssertEqual(album.filtered.map(\.id), [named.id])
+        let artist = ArtistViewModel(name: "Artist", libraryStore: library, playbackService: playback, listeningHistoryRepository: StubListeningHistoryRepository(sessions: []))
+        artist.query = "slow"; artist.recompute()
+        XCTAssertEqual(artist.filtered.map(\.id), [named.id])
+    }
+
+    func testExplicitFiltersCombineWithTextAndLyricMatchesAndSurviveEmptyQuery() async throws {
+        let direct = FileInfo(id: "/scope/explicit/direct.mp3", isDirectory: false, displayName: "Moon", musicDetails: ["bpm": "72"])
+        let lyricOnly = FileInfo(id: "/scope/explicit/lyrics.mp3", isDirectory: false, displayName: "Another Song", musicDetails: ["bpm": "72"])
+        let tooFast = FileInfo(id: "/scope/explicit/fast.mp3", isDirectory: false, displayName: "Moon Dance", musicDetails: ["bpm": "120"])
+        let repository = ScopedSearchLyricsFixture(texts: [lyricOnly.id: "We follow the moon"])
+        let vm = SearchSongsViewModel(libraryStore: makeLibrary([direct, lyricOnly, tooFast]), playbackService: InMemoryPlaybackService(store: PlaybackStore()), lyricsRepository: repository)
+        vm.query = "moon"
+        vm.toggleFilter("slow")
+        try await waitUntil { !vm.isFiltering && Set(vm.visibleSongs.map(\.id)) == [direct.id, lyricOnly.id] }
+        XCTAssertEqual(vm.query, "moon", "Selecting a metadata filter must retain the typed query")
+        vm.scope = .songs
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.map(\.id) == [direct.id] }
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+        vm.query = ""; vm.recompute()
+        try await waitUntil { !vm.isFiltering && Set(vm.visibleSongs.map(\.id)) == [direct.id, lyricOnly.id] }
+        vm.clearFilters()
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.count == 3 }
+        vm.toggleFilter("with lyrics"); vm.toggleFilter("without lyrics")
+        XCTAssertEqual(vm.selectedFilters, ["without lyrics"])
+        vm.toggleFilter("music only"); vm.toggleFilter("videos only")
+        XCTAssertFalse(vm.selectedFilters.contains("music only"))
+        XCTAssertTrue(vm.selectedFilters.contains("videos only"))
+    }
+
+    func testGlobalSongsScopeExcludesLyricOnlyMatchesAndClearsPreviousExcerpts() async throws {
+        let direct = FileInfo(id: "/scope/excerpts/title.mp3", isDirectory: false, displayName: "Luminous")
+        let lyricOnly = FileInfo(id: "/scope/excerpts/lyrics.mp3", isDirectory: false, displayName: "Other Song")
+        let repository = ScopedSearchLyricsFixture(texts: [lyricOnly.id: "A luminous chorus"])
+        let vm = SearchSongsViewModel(libraryStore: makeLibrary([direct, lyricOnly]), playbackService: InMemoryPlaybackService(store: PlaybackStore()), lyricsRepository: repository)
+        vm.query = "luminous"; vm.recompute()
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.count == 2 && !vm.lyricMatches.isEmpty }
+        vm.scope = .songs
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.map(\.id) == [direct.id] }
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+        vm.scope = .all
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.count == 2 && !vm.lyricMatches.isEmpty }
+        vm.query = "other"
+        XCTAssertTrue(vm.lyricMatches.isEmpty, "A pending new query must never retain an unrelated lyric excerpt")
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.map(\.id) == [lyricOnly.id] }
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+    }
+
+    func testLyricsScopeTreatsSmartPhraseAsContentAndRefreshesNewAttachments() async throws {
+        let titleOnly = FileInfo(id: "/scope/title-slow.mp3", isDirectory: false, displayName: "Slow")
+        let lyricOnly = FileInfo(id: "/scope/content.mp3", isDirectory: false, displayName: "Different Song")
+        let repository = ScopedSearchLyricsFixture()
+        let vm = SearchSongsViewModel(libraryStore: makeLibrary([titleOnly, lyricOnly]), playbackService: InMemoryPlaybackService(store: PlaybackStore()), lyricsRepository: repository)
+        vm.query = "slow"
+        vm.scope = .lyrics
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.isEmpty }
+        try await repository.saveLyrics("[00:01.00]Take it slow tonight", forMediaPath: lyricOnly.id)
+        NotificationCenter.default.post(name: .medioLyricsAvailabilityDidChange, object: nil, userInfo: ["path": lyricOnly.id])
+        try await waitUntil { !vm.isFiltering && vm.visibleSongs.map(\.id) == [lyricOnly.id] }
+        XCTAssertEqual(vm.lyricMatches[lyricOnly.id]?.line, "Take it slow tonight")
+        XCTAssertEqual(vm.songMatchReason(lyricOnly), String(localized: "Lyrics"))
+        XCTAssertFalse(vm.visibleSongs.contains(where: { $0.id == titleOnly.id }), "Lyrics scope excludes title-only matches")
+    }
+
+    func testAlbumKeepsTrackOrderAndLyricsScopeDoesNotLeakIntoSongs() async throws {
+        let first = FileInfo(id: "/scope/album/first.mp3", isDirectory: false, displayName: "Zulu", author: "Artist", album: "Album", trackNumber: "1")
+        let second = FileInfo(id: "/scope/album/second.mp3", isDirectory: false, displayName: "Alpha", author: "Artist", album: "Album", trackNumber: "2")
+        let repository = ScopedSearchLyricsFixture(texts: [first.id: "[00:01.00]Under a violet horizon"])
+        let playback = PlaybackStore()
+        let vm = AlbumViewModel(name: "Album", libraryStore: makeLibrary([second, first]), playbackService: InMemoryPlaybackService(store: playback), lyricsRepository: repository)
+        XCTAssertEqual(vm.filtered.map(\.id), [first.id, second.id])
+        vm.searchSort = .title
+        XCTAssertEqual(vm.filtered.map(\.id), [second.id, first.id])
+        vm.query = "violet horizon"
+        vm.recompute()
+        XCTAssertTrue(vm.filtered.isEmpty, "Songs searches metadata and does not silently search lyric content")
+        vm.searchScope = .lyrics
+        try await waitUntil { !vm.isSearchingLyrics && vm.filtered.map(\.id) == [first.id] }
+        XCTAssertEqual(vm.lyricMatches[first.id]?.line, "Under a violet horizon")
+        await vm.play(first)
+        XCTAssertEqual(playback.queue.map(\.id), [first.id])
+        vm.searchScope = .songs
+        XCTAssertTrue(vm.filtered.isEmpty)
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+    }
+
+    func testCollectionLyricsCacheRefreshesAfterBackgroundAttachment() async throws {
+        let song = FileInfo(id: "/scope/album/attachment.mp3", isDirectory: false, displayName: "Song", author: "Artist", album: "Album")
+        let repository = ScopedSearchLyricsFixture()
+        let vm = AlbumViewModel(name: "Album", libraryStore: makeLibrary([song]), playbackService: InMemoryPlaybackService(store: PlaybackStore()), lyricsRepository: repository)
+        vm.query = "newly attached"
+        vm.searchScope = .lyrics
+        try await waitUntil { !vm.isSearchingLyrics && vm.filtered.isEmpty }
+        try await repository.saveLyrics("Newly attached lyrics", forMediaPath: song.id)
+        NotificationCenter.default.post(name: .medioLyricsAvailabilityDidChange, object: nil, userInfo: ["path": song.id])
+        try await waitUntil { !vm.isSearchingLyrics && vm.filtered.map(\.id) == [song.id] }
+        XCTAssertEqual(vm.lyricMatches[song.id]?.line, "Newly attached lyrics")
+    }
+
+    func testArtistScopesHideUnrelatedSectionsAndExplainInheritedAlbumMatches() async throws {
+        let first = FileInfo(id: "/scope/artist/one.mp3", isDirectory: false, displayName: "Violet", author: "Artist", album: "First Album")
+        let second = FileInfo(id: "/scope/artist/two.mp3", isDirectory: false, displayName: "Other Song", author: "Artist", album: "Second Album")
+        let repository = ScopedSearchLyricsFixture(texts: [second.id: "[00:02.00]A violet horizon"])
+        let playback = PlaybackStore()
+        let vm = ArtistViewModel(name: "Artist", libraryStore: makeLibrary([first, second]), playbackService: InMemoryPlaybackService(store: playback), listeningHistoryRepository: StubListeningHistoryRepository(sessions: []), lyricsRepository: repository)
+        vm.query = "violet"
+        vm.searchScope = .albums
+        XCTAssertEqual(vm.filteredAlbums.map(\.name), ["First Album"])
+        XCTAssertEqual(vm.albumMatchReason(try XCTUnwrap(vm.filteredAlbums.first)), String(localized: "Includes matching songs"))
+        XCTAssertTrue(vm.filtered.isEmpty)
+        XCTAssertTrue(vm.filteredMostPlayedSongs.isEmpty)
+        await vm.play(first)
+        XCTAssertTrue(playback.queue.isEmpty)
+
+        vm.searchScope = .lyrics
+        try await waitUntil { !vm.isSearchingLyrics && vm.filtered.map(\.id) == [second.id] }
+        XCTAssertTrue(vm.discography.isEmpty)
+        XCTAssertTrue(vm.filteredAlbums.isEmpty)
+        XCTAssertTrue(vm.filteredMostPlayedSongs.isEmpty)
+        XCTAssertEqual(vm.songMatchReason(second), String(localized: "Lyrics"))
+
+        vm.searchScope = .songs
+        XCTAssertEqual(vm.filtered.map(\.id), [first.id])
+        XCTAssertTrue(vm.discography.isEmpty)
+        XCTAssertTrue(vm.lyricMatches.isEmpty)
+    }
+}
+
+private struct CachedSearchLyricsAssociations: LyricsFileAssociationRepository {
+    let paths: [String: String]
+    func getAssociatedLyricsFile(forMediaPath path: String) -> String? { paths[path] }
+    func setAssociatedLyricsFile(_ lyricsPath: String, forMediaPath path: String) async throws {}
+    func removeAssociatedLyricsFile(forMediaPath path: String) async throws {}
+}
+
+final class CachedAttachmentLyricsSearchTests: XCTestCase {
+    private func temporaryFolder() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("cached-lyric-search-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+    private func record(_ id: Int, text: String) -> LRCLIBRecord {
+        LRCLIBRecord(id: id, trackName: nil, artistName: nil, albumName: nil, duration: nil, instrumental: false, plainLyrics: text, syncedLyrics: nil)
+    }
+
+    func testBatchSearchReadsOfflineServerAndInternetAttachmentsWithStableRemoteIDs() async throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let server = LRCLIBAttachmentStore(rootURL: folder.appendingPathComponent("Server"))
+        let internet = LRCLIBAttachmentStore(rootURL: folder.appendingPathComponent("Internet"))
+        let first = RemoteMediaIdentity(serverID: UUID(), songID: "cached", coverID: "original-cover")
+        let changedCover = RemoteMediaIdentity(serverID: first.serverID, songID: first.songID, coverID: "new-cover")
+        let second = RemoteMediaIdentity(serverID: first.serverID, songID: "internet-only")
+        _ = try internet.save(record(1, text: "Internet fallback"), for: first.value)
+        _ = try server.save(record(2, text: "Server lyrics take precedence"), for: first.value)
+        _ = try internet.save(record(3, text: "Cached internet lyrics"), for: second.value)
+        let songs = [first.value, changedCover.value, second.value].map {
+            FileInfo(id: $0, isDirectory: false, displayName: UUID().uuidString, author: nil, album: nil)
+        }
+        let repository = FileLyricsRepository(internetAttachments: internet, serverAttachments: server)
+        let result = try await repository.loadLyricsForSearch(for: songs)
+        XCTAssertEqual(result[first.value], "Server lyrics take precedence")
+        XCTAssertEqual(result[changedCover.value], "Server lyrics take precedence")
+        XCTAssertEqual(result[second.value], "Cached internet lyrics")
+    }
+
+    func testLocalAndManagedLyricsRemainAheadOfDownloadedAssociationsInBatchSearch() async throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let internet = LRCLIBAttachmentStore(rootURL: folder.appendingPathComponent("Internet"))
+        let server = LRCLIBAttachmentStore(rootURL: folder.appendingPathComponent("Server"))
+        let remote = RemoteMediaIdentity(serverID: UUID(), songID: "managed-priority").value
+        _ = try internet.save(record(1, text: "Downloaded fallback"), for: remote)
+        let managedFolder = try LyricsManagedStorage.ensureLyricsDirectoryExists()
+        let managed = managedFolder.appendingPathComponent(LyricsManagedStorage.safeName(forMediaPath: remote) + ".lrc")
+        defer { try? FileManager.default.removeItem(at: managed) }
+        try Data("Managed lyrics".utf8).write(to: managed)
+        let downloaded = try XCTUnwrap(internet.lyricsURL(for: remote))
+        let associatedPath = folder.appendingPathComponent("explicit.lrc")
+        try Data("Explicit device lyrics".utf8).write(to: associatedPath)
+        let explicit = RemoteMediaIdentity(serverID: UUID(), songID: "explicit-priority").value
+        _ = try server.save(record(2, text: "Cached server fallback"), for: explicit)
+        let repository = FileLyricsRepository(associationRepository: CachedSearchLyricsAssociations(paths: [remote: downloaded.path, explicit: associatedPath.path]), internetAttachments: internet, serverAttachments: server)
+        let result = try await repository.loadLyricsForSearch(for: [remote, explicit].map {
+            FileInfo(id: $0, isDirectory: false, displayName: UUID().uuidString, author: nil, album: nil)
+        })
+        XCTAssertEqual(result[remote], "Managed lyrics")
+        XCTAssertEqual(result[explicit], "Explicit device lyrics")
+    }
+
+    func testLaterDeviceSidecarPrecedesCachedInternetLyricsInBatchSearch() async throws {
+        let folder = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let internet = LRCLIBAttachmentStore(rootURL: folder.appendingPathComponent("Internet"))
+        let server = LRCLIBAttachmentStore(rootURL: folder.appendingPathComponent("Server"))
+        let media = folder.appendingPathComponent(UUID().uuidString + ".mp3")
+        _ = try internet.save(record(1, text: "Cached internet fallback"), for: media.path)
+        try Data("Later local sidecar".utf8).write(to: media.deletingPathExtension().appendingPathExtension("lrc"))
+        let repository = FileLyricsRepository(internetAttachments: internet, serverAttachments: server)
+        let result = try await repository.loadLyricsForSearch(forMediaPaths: [media.path])
+        XCTAssertEqual(result[media.path], "Later local sidecar")
+    }
+}
+
+
+final class SubtitleWebsiteTests: XCTestCase {
+    func testDownloadedZipExtractsOnlySubtitles() throws {
+        let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("zip")
+        try Data(base64Encoded: "UEsDBBQAAAAIAAOoYV3xjtnWLwAAADcAAAAMAAAATW92aWUuZW4uc3J0M+QyMLACIUMdAwMDBV1dOwWogDFIgMu/KDM9My8xR6EktbhEISUzMSc/vTSVCwBQSwMEFAAAAAgAA6hhXeLWiA0IAAAABgAAAA0AAAB1bnJlbGF0ZWQudHh0y0zPyy9KBQBQSwECFAMUAAAACAADqGFd8Y7Z1i8AAAA3AAAADAAAAAAAAAAAAAAAgAEAAAAATW92aWUuZW4uc3J0UEsBAhQDFAAAAAgAA6hhXeLWiA0IAAAABgAAAA0AAAAAAAAAAAAAAIABWQAAAHVucmVsYXRlZC50eHRQSwUGAAAAAAIAAgB1AAAAjAAAAAAA")!.write(to: archive)
+        defer { try? FileManager.default.removeItem(at: archive) }
+        let files = try SubtitleWebsiteFiles.unpack(archive)
+        defer { files.forEach { try? FileManager.default.removeItem(at: $0) } }
+        XCTAssertEqual(files.count, 1)
+        XCTAssertEqual(files[0].lastPathComponent, "Movie.en.srt")
+        XCTAssertEqual(try CaptionCue.parse(CaptionCue.read(files[0])).first?.text, "Original test dialogue")
+    }
+    func testSubtitleArchiveRejectsTraversalAndInvalidData() throws {
+        let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("zip")
+        defer { try? FileManager.default.removeItem(at: archive) }
+        try Data(base64Encoded: "UEsDBBQAAAAAAAOoYV3xjtnWNwAAADcAAAANAAAALi4vZXNjYXBlLnNydDEKMDA6MDA6MDEsMDAwIC0tPiAwMDowMDowMywwMDAKT3JpZ2luYWwgdGVzdCBkaWFsb2d1ZQpQSwMEFAAAAAAAA6hhXeLWiA0GAAAABgAAAA0AAAB1bnJlbGF0ZWQudHh0aWdub3JlUEsBAhQDFAAAAAAAA6hhXfGO2dY3AAAANwAAAA0AAAAAAAAAAAAAAIABAAAAAC4uL2VzY2FwZS5zcnRQSwECFAMUAAAAAAADqGFd4taIDQYAAAAGAAAADQAAAAAAAAAAAAAAgAFiAAAAdW5yZWxhdGVkLnR4dFBLBQYAAAAAAgACAHYAAACTAAAAAAA=")!.write(to: archive)
+        XCTAssertThrowsError(try SubtitleWebsiteFiles.unpack(archive))
+        try Data("<html>not subtitles</html>".utf8).write(to: archive)
+        XCTAssertThrowsError(try SubtitleWebsiteFiles.unpack(archive))
+    }
+}
+
+final class AutomaticMovieSubtitleMatchTests: XCTestCase {
+    func testTitleAndYearMustMatchBeforeAutomaticAssignment() {
+        XCTAssertTrue(MovieSubtitleMatch.matchesTitle("1917 (2019)", original: "1917.2019.1080p.mkv"))
+        XCTAssertTrue(MovieSubtitleMatch.matchesTitle("2001: A Space Odyssey (1968)", original: "2001: A Space Odyssey 1968.mkv"))
+        XCTAssertTrue(MovieSubtitleMatch.matchesTitle("GoodFellas (1990)", original: "GoodFellas.1990.1080p.BluRay.mkv"))
+        XCTAssertFalse(MovieSubtitleMatch.matchesTitle("GoodFellas (2026)", original: "GoodFellas.1990.1080p.mkv"))
+        XCTAssertFalse(MovieSubtitleMatch.matchesTitle("Another Movie (1990)", original: "GoodFellas.1990.mkv"))
+        XCTAssertLessThan(MovieSubtitleMatch.releaseScore("Show.S01E02.srt", original: "Show.S01E01.mkv"), 0)
+        XCTAssertGreaterThan(MovieSubtitleMatch.releaseScore("Movie.1990.1080p.BluRay.srt", original: "Movie.1990.1080p.BluRay.mkv"), MovieSubtitleMatch.releaseScore("Movie.1990.Extended.srt", original: "Movie.1990.1080p.BluRay.mkv"))
+    }
+}
+
+@MainActor
+final class AutomaticMovieSubtitleLiveTests: XCTestCase {
+    func testPublicWebsiteAutomaticallyAttachesMatchingMovieSubtitles() async throws {
+        try await verifyAutomaticAttachment(explicitSearch: false)
+    }
+    func testSearchSubtitlesAutomaticallyDownloadsAndAssignsWithoutBrowsing() async throws {
+        try await verifyAutomaticAttachment(explicitSearch: true)
+    }
+    private func verifyAutomaticAttachment(explicitSearch: Bool) async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["MEDIO_LIVE_SUBTITLE_TEST"] == "1", "Optional live-provider integration check")
+        let originalPermission = OnlineAccessStore.shared.masterEnabled
+        OnlineAccessStore.shared.masterEnabled = true
+        defer { OnlineAccessStore.shared.masterEnabled = originalPermission }
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "sample", withExtension: "mkv", subdirectory: "VideoFixtures"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mkv")
+        try FileManager.default.copyItem(at: source, to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        var preferences = VideoFilePreferences(); preferences.movieOverride = true; preferences.subtitleLanguage = "en"
+        try preferences.save(file.path)
+        let container = AppContainer.shared
+        let store = PlaybackStore()
+        store.nowPlaying = MediaItem(id: file.path, title: "GoodFellas (1990)", isVideo: true, durationMs: 7_200_000)
+        let content: AnyView
+        if explicitSearch {
+            content = AnyView(MovieSubtitleSearch(path: file.path, title: "GoodFellas (1990)", attached: { track, language in
+                var saved = VideoFilePreferences.load(file.path)
+                saved.tracks.append(track); saved.captionID = track.id; saved.subtitleLanguage = language
+                try saved.save(file.path)
+                try await container.lyricsFileAssociationRepository.setAssociatedLyricsFile(track.url.path, forMediaPath: file.path)
+            }).environmentObject(AppRouter()))
+        } else { content = AnyView(AutomaticMovieSubtitles(playback: store, container: container)) }
+        let host = UIHostingController(rootView: content)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = host; window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        XCTAssertNotNil(host.view.window)
+        defer { window.isHidden = true }
+        func website(_ view: UIView) -> WKWebView? {
+            if let web = view as? WKWebView { return web }
+            return view.subviews.lazy.compactMap { website($0) }.first
+        }
+        var lastPage = "No website loaded"
+        var seenWeb = false, missingPolls = 0
+        for _ in 0..<180 {
+            if container.lyricsFileAssociationRepository.getAssociatedLyricsFile(forMediaPath: file.path) != nil { break }
+            if let web = website(host.view) {
+                seenWeb = true; missingPolls = 0
+                lastPage = (web.title ?? "") + " " + (web.url?.absoluteString ?? "")
+                let state = try? await web.evaluateJavaScript("JSON.stringify({query:document.querySelector('input[placeholder*=\"Search\"]')?.value,options:Array.from(document.querySelectorAll('[role=option]')).map(e=>e.textContent)})")
+                lastPage += " " + (state as? String ?? "")
+            } else if seenWeb {
+                missingPolls += 1
+                if missingPolls > 12 { break }
+            }
+            try await Task.sleep(nanoseconds: 250_000_000)
+        }
+        let captionPath = container.lyricsFileAssociationRepository.getAssociatedLyricsFile(forMediaPath: file.path)
+        defer {
+            for track in VideoFilePreferences.load(file.path).tracks { try? FileManager.default.removeItem(at: track.url) }
+        }
+        try await container.lyricsFileAssociationRepository.removeAssociatedLyricsFile(forMediaPath: file.path)
+        let caption = try XCTUnwrap(captionPath, "Automatic attachment did not finish. Last page: \(lastPage)")
+        XCTAssertFalse(CaptionCue.parse(try CaptionCue.read(URL(fileURLWithPath: caption))).isEmpty)
+    }
+}
+
+@MainActor
+final class MovieAudioExcerptTests: XCTestCase {
+    func testDecoderExtractsBoundedAudioFromMKVWithoutSecondCodecLibrary() async throws {
+        let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "sample", withExtension: "mkv", subdirectory: "VideoFixtures"))
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+        defer { try? FileManager.default.removeItem(at: output) }
+        try await MovieAudioExcerpt.extract(path: source.path, start: 0, duration: 0.5, to: output)
+        let audio = try AVAudioFile(forReading: output)
+        XCTAssertEqual(audio.processingFormat.sampleRate, 16000)
+        XCTAssertEqual(audio.processingFormat.channelCount, 1)
+        XCTAssertGreaterThan(audio.length, 100)
+        XCTAssertLessThanOrEqual(audio.length, 16000)
+    }
+}
+
+final class CaptionLanguageRegressionTests: XCTestCase {
+    func testSubtitleAutomaticSelectionValidatesLanguageTimingAndCompleteMovie() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let english = folder.appendingPathComponent("Movie.2003.en.srt")
+        let french = folder.appendingPathComponent("Movie.2003.fr.srt")
+        let partial = folder.appendingPathComponent("Movie.2003.CD1.en.srt")
+        let invalid = folder.appendingPathComponent("Movie.2003.en.vtt")
+        let line = "1\n00:00:01,000 --> 00:00:05,000\n"
+        try (line + "This is the story of a family who lived together in a beautiful house by the river. They were happy to see each other again.").write(to: english, atomically: true, encoding: .utf8)
+        try (line + "Ceci est une histoire qui se passe dans une petite maison au bord de la rivière. Les enfants sont heureux de revoir leurs amis.").write(to: french, atomically: true, encoding: .utf8)
+        try FileManager.default.copyItem(at: english, to: partial)
+        try "not timed captions".write(to: invalid, atomically: true, encoding: .utf8)
+        XCTAssertEqual(MovieSubtitleMatch.bestFile([french, english], original: "Movie.2003.mkv", language: "en"), english)
+        XCTAssertNil(MovieSubtitleMatch.bestFile([french], original: "Movie.2003.mkv", language: "en"))
+        XCTAssertNil(MovieSubtitleMatch.bestFile([partial], original: "Movie.2003.mkv", language: "en"))
+        XCTAssertNil(MovieSubtitleMatch.bestFile([invalid], original: "Movie.2003.mkv", language: "en"))
+        XCTAssertEqual(MovieSubtitleMatch.bestFile([partial], original: "Movie.2003.CD1.mkv", language: "en"), partial)
+    }
+    func testLanguageVariantsShareTheirPrimaryLanguage() {
+        XCTAssertEqual(CaptionLanguagePreferences.primary("zh-Hant"), "zh")
+        XCTAssertEqual(CaptionLanguagePreferences.primary("zh_Hans"), "zh")
+        XCTAssertEqual(CaptionLanguagePreferences.primary("pt-BR"), "pt")
     }
 }

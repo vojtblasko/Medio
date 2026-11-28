@@ -12,7 +12,7 @@ aliases:
 
 # Search
 
-Search spans files, songs, albums, artists, metadata, and lyrics. It relies on the library text index for fast matching and the lyrics repository for lyric text.
+The Search tab covers songs, albums, artists, metadata, and saved lyric text for one selected device/server source. Home and folder browsers provide contextual file/folder search. The library text index supports metadata matching, while the lyrics repository supplies saved lyric content.
 
 ## Search Inputs
 
@@ -28,8 +28,11 @@ Search can surface:
 - songs
 - albums
 - artists
-- files/folders
 - lyric matches
+
+Global device search offers All, Songs, Albums, Artists, and Lyrics. Albums offer Songs/Lyrics; artists offer All/Songs/Albums/Lyrics. Server catalog search offers its supported Songs/Albums/Artists categories. Contextual collection searches remain within the current collection and its loaded songs.
+
+Typed words remain literal, including titles such as “Slow.” Metadata filters are explicit choices in the visible filter menu and Search Options; active choices appear as removable bubbles. Direct names rank before indirect matches, with visible metadata captions or lyric excerpts explaining the result. Songs excludes lyric-only matches. Play Results uses only the visible songs in the active scope and ordering.
 
 ## Performance Notes
 

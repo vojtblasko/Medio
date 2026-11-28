@@ -1,6 +1,8 @@
 import SwiftUI
 import Foundation
 import UIKit
+import Intents
+import UniformTypeIdentifiers
 
 struct DiagnosticEntry: Codable, Identifiable, Equatable {
     let id: UUID
@@ -25,6 +27,8 @@ final class DiagnosticsCenter: ObservableObject {
         static let internetEntries = "medio.diagnostics.internet.entries"
         static let interactionEntries = "medio.diagnostics.interaction.entries"
         static let storageReport = "medio.diagnostics.storage.report"
+        static let performanceEntries = "medio.diagnostics.performance.entries"
+        static let sanitizedReports = "medio.diagnostics.sanitizedReports"
     }
 
     @Published var storageEnabled = false {
@@ -39,9 +43,29 @@ final class DiagnosticsCenter: ObservableObject {
     @Published private(set) var internetEntries: [DiagnosticEntry] = []
     @Published private(set) var interactionEntries: [DiagnosticEntry] = []
     @Published private(set) var storageReport = ""
+    @Published var performanceEnabled = false {
+        didSet { defaults.set(performanceEnabled, forKey: "medio.diagnostics.performance.enabled") }
+    }
+    @Published private(set) var performanceEntries: [DiagnosticEntry] = []
+
+    func recordPerformance(_ operation: String, elapsed: TimeInterval) {
+        guard performanceEnabled else { return }
+        append(DiagnosticEntry(message: String(format: "%@: %.2f s\n%@", operation, elapsed, performanceSnapshot)),
+               to: &performanceEntries, key: Key.performanceEntries)
+    }
+    var performanceSnapshot: String {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        let cpu = Double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + Double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1_000_000
+        return String(format: "Peak resident memory: %.1f MB\nProcess CPU time: %.2f s\nThermal state: %d\nLow power: %@\nAnalysis jobs: %d\n%@", Double(usage.ru_maxrss) / 1_048_576, cpu, ProcessInfo.processInfo.thermalState.rawValue, ProcessInfo.processInfo.isLowPowerModeEnabled.description, MusicAnalysisCoordinator.shared.pendingJobCount, ArtworkCache.shared.performanceSummary)
+    }
+    func clearPerformance() {
+        performanceEntries = []
+        defaults.removeObject(forKey: Key.performanceEntries)
+    }
 
     var allEnabled: Bool {
-        storageEnabled && internetEnabled && interactionEnabled
+        storageEnabled && internetEnabled && interactionEnabled && performanceEnabled
     }
 
     private let defaults: UserDefaults
@@ -51,18 +75,27 @@ final class DiagnosticsCenter: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        if !defaults.bool(forKey: Key.sanitizedReports) {
+            for key in [Key.internetEntries, Key.interactionEntries, Key.storageReport, Key.performanceEntries] {
+                defaults.removeObject(forKey: key)
+            }
+            defaults.set(true, forKey: Key.sanitizedReports)
+        }
         storageEnabled = defaults.bool(forKey: Key.storageEnabled)
         internetEnabled = defaults.bool(forKey: Key.internetEnabled)
         interactionEnabled = defaults.bool(forKey: Key.interactionEnabled)
         internetEntries = Self.decodeEntries(defaults.data(forKey: Key.internetEntries), decoder: decoder)
         interactionEntries = Self.decodeEntries(defaults.data(forKey: Key.interactionEntries), decoder: decoder)
         storageReport = defaults.string(forKey: Key.storageReport) ?? ""
+        performanceEnabled = defaults.bool(forKey: "medio.diagnostics.performance.enabled")
+        performanceEntries = Self.decodeEntries(defaults.data(forKey: Key.performanceEntries), decoder: decoder)
     }
 
     func setAllEnabled(_ enabled: Bool) {
         storageEnabled = enabled
         internetEnabled = enabled
         interactionEnabled = enabled
+        performanceEnabled = enabled
     }
 
     func replaceStorageReport(_ report: String) {
@@ -127,7 +160,8 @@ struct SettingsPanel: View {
     @ObservedObject private var settingsStore: SettingsStore
     @ObservedObject private var onlineAccess = OnlineAccessStore.shared
 
-    init(vm: SettingsViewModel, container: AppContainer) {
+    init(vm: SettingsViewModel, container: AppContainer, category: SettingsCategory? = nil) {
+        self.category = category
         self.vm = vm
         self.container = container
         self.settingsStore = container.settingsStore
@@ -135,8 +169,23 @@ struct SettingsPanel: View {
     @EnvironmentObject var batterySaver: BatterySaverService
     @EnvironmentObject private var router: AppRouter
 
+    @AppStorage("medio.player.longPressEdit") private var longPressEdit = true
+    @AppStorage("medio.player.swipeTracks") private var swipeTracks = true
+    @AppStorage("medio.player.showAlbumYear") private var playerAlbumYear = false
+    @AppStorage("medio.miniPlayer.showAlbumYear") private var miniAlbumYear = false
+    @AppStorage("medio.lockScreen.artworkEnabled") private var lockScreenArtwork = true
+    @AppStorage("medio.widget.transport") private var widgetTransport = "tracks"
+    @AppStorage("medio.haptics.enabled") private var hapticsEnabled = true
+    @AppStorage("medio.performance.idleStems") private var idleStems = true
+    @AppStorage("medio.miniPlayer.collapse") private var collapseMiniPlayer = true
+    @AppStorage("medio.appearance") private var appearance = "system"
+    @AppStorage(FavoriteSymbolStyle.storageKey) private var favoriteSymbol = FavoriteSymbolStyle.like
+    @State private var reloadStatus = ""
+    @State private var reloading = false
     @State private var showCacheAlert = false
     @State private var isExportingMedioReCapped = false
+    @State private var recapImageURL: URL?
+    @State private var showingRecap = false
     @State private var medioReCappedExportStatus = ""
     @State private var showMedioReCappedAlert = false
     @State private var persistenceErrorMessage = ""
@@ -148,11 +197,83 @@ struct SettingsPanel: View {
     @State private var isMakingLivied = false
     @State private var liviedStatus = ""
     @State private var showLiviedAlert = false
+    @State private var settingsSearch = ""
+    var category: SettingsCategory? = nil
     private let priorityFolderOptions = [0, 2, 4, 6, 8, 10]
 
     var body: some View {
         Group {
             List {
+                if category == nil {
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 16)], alignment: .leading, spacing: 16) {
+                            ForEach(SettingsCategory.allCases.filter { settingsSearch.isEmpty || $0.matches(settingsSearch) }) { destination in
+                                Button { router.present(.settingsCategory(destination)) } label: {
+                                    VStack(alignment: .leading, spacing: 14) {
+                                        Image(systemName: destination.icon)
+                                            .font(.system(size: 22, weight: .medium))
+                                            .foregroundStyle(Color.accentColor)
+                                            .frame(width: 46, height: 46)
+                                            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 13))
+                                        Text(destination.title).font(.headline).foregroundStyle(.primary)
+                                        Text(destination.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                                    .padding(20)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+                                }
+                                .buttonStyle(.plain).hoverEffect(.highlight)
+                                .accessibilityIdentifier("settings_category_\(destination.rawValue)")
+                            }
+                        }
+                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                    } else {
+                    ForEach(SettingsCategory.allCases.filter { settingsSearch.isEmpty || $0.matches(settingsSearch) }) { destination in
+                        Button {
+                            router.present(.settingsCategory(destination))
+                        } label: {
+                            Label {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(destination.title)
+                                    Text(destination.subtitle).font(.caption).foregroundStyle(.secondary)
+                                }
+                            } icon: { Image(systemName: destination.icon) }
+                        }
+                        .accessibilityIdentifier("settings_category_\(destination.rawValue)")
+                    }
+                    }
+                    if !settingsSearch.isEmpty && !SettingsCategory.allCases.contains(where: { $0.matches(settingsSearch) }) {
+                        Text("No matching settings").foregroundStyle(.secondary)
+                    }
+                }
+                if category == .siri {
+                    Section("Siri & Shortcuts") {
+                        #if MEDIO_SIRIKIT
+                        Button("Enable Siri for Medio") {
+                            INPreferences.requestSiriAuthorization { _ in }
+                        }
+                        Button("Open Siri App Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                        }
+
+                        Text("Use Medio actions in Shortcuts or ask Siri with ‘in Medio’. Music searches use your imported files and saved lyrics.")
+                        #else
+                        Text("Use the Medio actions in Shortcuts for voice control in this build.")
+                        #endif
+                        Text("Play music • Pause • Stop • Next • Previous • Seek • Shuffle • Repeat")
+                        Text("Ask what’s playing, favorite the current song, or copy it to a library folder.")
+                        Text("Search for a title, artist, album, folder, genre, decade, or a line of saved lyrics. Unavailable music must be imported first.")
+                    }
+                }
+                if category == .general {
+                Section("Appearance") {
+                    Picker("Appearance", selection: $appearance) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }.pickerStyle(.segmented)
+                    .accessibilityIdentifier("settings_appearance")
+                }
                 Section("Language") {
                     Button("App Language") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -160,8 +281,56 @@ struct SettingsPanel: View {
                     Text("Uses your device language by default. English, Czech, German, French, French (Canada), Bulgarian, and Slovak are available in iOS app settings.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                }
+
+                if category == .playback {
+                Section("Now Playing Controls") {
+                    Picker("Favorites Icon", selection: $favoriteSymbol) {
+                        ForEach(FavoriteSymbolStyle.allCases) { style in
+                            Label(style.title, systemImage: style.symbol()).tag(style)
+                        }
+                    }.accessibilityValue(favoriteSymbol.title).accessibilityIdentifier("settings_favorites_icon")
+                    Toggle("Long Press Background to Edit", isOn: $longPressEdit)
+                    Toggle("Swipe to Change Songs", isOn: $swipeTracks)
+                    Toggle("Show Album & Release Year in Now Playing", isOn: $playerAlbumYear)
+                    Text("Use the three dots menu to customize the player at any time.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Mini Player") {
+                    Toggle("Show Album & Release Year in Mini Player", isOn: $miniAlbumYear)
+                    Toggle("Collapse Mini Player into Tab Bar", isOn: $collapseMiniPlayer)
+                    Text("Turn off to keep the mini player and page buttons visible together.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Song Transitions") {
+                    Button {
+                        router.present(.autoMix(collectionID: "global", title: String(localized: "AutoMix"), paths: []))
+                    } label: {
+                        Label("AutoMix & Transitions", systemImage: "waveform.path")
+                    }.accessibilityIdentifier("settings_automix")
+                    Text("Enable AutoMix in a playlist, album, artist or folder. Set the blend, switch point and incoming song position, then customize individual transitions.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
+                AnimatedArtworkSettings()
+                Section("Vocals & Music") {
+                    Label("On-device separation", systemImage: "mic.fill")
+                    Text("Open Now Playing, tap the three dots, then choose Vocals & Music. Prepare a song to adjust its vocal and background music levels independently.").font(.footnote).foregroundStyle(.secondary)
+                    Text(VocalMixSupport.requirement).font(.footnote).foregroundStyle(.secondary)
+                }
+                MoviePlaybackSettings()
+                Section("Lock Screen & Control Center") {
+                    Toggle("Lock Screen Artwork", isOn: $lockScreenArtwork)
+                        .accessibilityIdentifier("settings_lock_screen_artwork")
+                    Text("iOS controls artwork expansion and the blended background. Turning this off also hides artwork in Control Center.").font(.caption).foregroundStyle(.secondary)
+                }
+                Section("System Playback Controls") {
+                    Picker("Skip Buttons", selection: $widgetTransport) {
+                        Text("Previous / Next Song").tag("tracks")
+                        Text("Back / Forward 15 Seconds").tag("seconds")
+                    }.accessibilityIdentifier("settings_widget_transport")
+                }
 
                 Section("Playback") {
+                    Toggle("Haptic Feedback", isOn: $hapticsEnabled)
                     Toggle("Battery Saver Mode (Mimic)", isOn: $batterySaver.manualSaverEnabled)
                         .onChange(of: batterySaver.manualSaverEnabled) { _ in
                             batterySaver.updateEffectiveMode()
@@ -172,32 +341,104 @@ struct SettingsPanel: View {
                             .foregroundStyle(.orange)
                     }
                 }
+                }
 
+                if category == .lyrics {
+                    PlaybackLyricsSettings()
+                    CaptionLanguageSettings()
+                    Section("Lyrics Translation") { LyricsTranslationSettings() }
+                }
+                if category == .performance {
+                Section("Performance") {
+                    Toggle("Low Power Mode: Media Only", isOn: $batterySaver.disableBackgroundInLowPower)
+                    Text("When Low Power Mode is on, stop automatic analysis, audio preparation, translation and sharing. Media playback remains available.").font(.caption).foregroundStyle(.secondary)
+                    Toggle("Prepare Vocals & Music While Idle", isOn: $idleStems)
+                    Text("Prepares audio while Medio is idle. Adding a vocal or music control starts the one-time model download if needed. Prepares the current song first, then upcoming queue songs, even during playback. Ordinary taps do not interrupt processing. Stops for Low Power Mode or overheating; completed processing chunks are kept.").font(.caption).foregroundStyle(.secondary)
+                }
+                }
+
+                if category == .playback {
+                Section("Now Playing Background") {
+                    Picker("Background", selection: $settingsStore.nowPlayingBackgroundMode) {
+                        Text("Artwork Colors").tag(NowPlayingBackgroundMode.dynamic)
+                        Text("Liquid Artwork").tag(NowPlayingBackgroundMode.liquid)
+                        Text("Album Color").tag(NowPlayingBackgroundMode.albumThemed)
+                        Text("Solid Color").tag(NowPlayingBackgroundMode.custom)
+                    }
+                    if settingsStore.nowPlayingBackgroundMode == .custom {
+                        ColorPicker("Solid Color", selection: Binding(
+                            get: { Color(uiColor: UIColor(hexRGBA: settingsStore.nowPlayingCustomBackgroundColor.rgba)) },
+                            set: { settingsStore.nowPlayingCustomBackgroundColor = ColorToken(rgba: UIColor($0).rgbaToken) }
+                        ), supportsOpacity: false)
+                    }
+                }
                 PlaybackIndicatorSettingsSection()
+                }
 
+                if category == .sharing {
                 AudioSharingSettingsSection(sharing: container.audioSharing)
+                }
 
+                if category == .privacy {
+                Section {
+                    NavigationLink("Privacy Policy") {
+                        ScrollView {
+                            let policy = Bundle.main.url(forResource: "PRIVACY", withExtension: "txt")
+                                .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+                            Text(policy ?? String(localized: "The privacy policy could not be loaded."))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(24)
+                        }
+                        .navigationTitle("Privacy Policy")
+                    }
+                }
                 Section("Online Access") {
                     Toggle("App Can Connect to the Internet", isOn: internetAccessBinding)
                         .accessibilityIdentifier("settings_internet_access")
+                    Text("Online features may send media search terms and connection information to the services listed in the privacy policy.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Automatically Attach Lyrics from LRCLIB (won’t override on-device lyrics or subtitles)", isOn: $onlineAccess.automaticLyricsEnabled)
+                        .disabled(!onlineAccess.masterEnabled)
+                        .accessibilityIdentifier("settings_automatic_lrclib")
+                    Text("Automatically checks device and server songs in small batches. Existing lyrics are kept. New work pauses in the background and resumes when you return.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if onlineAccess.automaticLyricsEnabled { AutomaticLyricsPreparationStatus(preparation: container.automaticLyrics) }
 
-                    ForEach(OnlineFeature.allCases) { feature in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(feature.title)
-                            Text("Transferred: \(ByteCountFormatter.string(fromByteCount: onlineAccess.transferredBytes[feature.rawValue, default: 0], countStyle: .file))")
-                                .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Music Categories: ISRC, Genres & Tags", isOn: $onlineAccess.categoriesEnabled)
+                        .accessibilityIdentifier("settings_online_categories")
+                        .disabled(!onlineAccess.masterEnabled || !onlineAccess.backgroundAnalysisEnabled)
+                    Toggle("Collect Album Information Online", isOn: $onlineAccess.albumInformationEnabled)
+                        .accessibilityIdentifier("settings_online_albums")
+                        .disabled(!onlineAccess.masterEnabled)
+                    Text("Looks up release track counts, composers, writers and performers on MusicBrainz when you open About Album. Off by default.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Artist Information & Images", isOn: $onlineAccess.artistImagesEnabled)
+                        .accessibilityIdentifier("settings_online_artists")
+                        .disabled(!onlineAccess.masterEnabled)
+                    Text("Artist information and images use MusicBrainz and Wikimedia. Category lookup requires background song analysis to be enabled.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    DisclosureGroup("Internet Usage") {
+                        ForEach(OnlineFeature.allCases) { feature in
+                            HStack { Text(feature.title); Spacer(); Text(ByteCountFormatter.string(fromByteCount: onlineAccess.transferredBytes[feature.rawValue, default: 0], countStyle: .file)).foregroundStyle(.secondary) }
                         }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityIdentifier("settings_online_\(feature.rawValue)")
                     }
                     Text("Usage since \(onlineAccess.trackingSince.formatted(date: .abbreviated, time: .omitted)). Includes sent and received HTTP data; excludes cached responses and connection overhead.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text(String(localized: "These internet functions fetch artist pictures. Local audio sharing has its own switch and usage counter above. GitHub reports open in your browser, whose usage is not counted here."))
+                    Text(String(localized: "These internet functions fetch artist pictures and recording ISRCs, genres and tags. Local audio sharing has its own settings page and usage counter. GitHub reports open in your browser, whose usage is not counted here."))
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Reset Internet Usage") { onlineAccess.resetUsage() }
                 }
 
+                }
+
+                if category == .library {
+                MediaAnalysisSettings(container: container)
                 Section("Library") {
+                    Toggle("Background Song Analysis", isOn: $onlineAccess.backgroundAnalysisEnabled)
+                        .accessibilityIdentifier("settings_background_analysis")
+                    Text("Builds categories on this device for radio and adaptive playlists while Medio is open. Turning this off also turns off and blocks internet category lookup. Saved details are kept.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle("Show Unknown Artists", isOn: $vm.showUnknownArtists)
                         .accessibilityIdentifier("settings_show_unknown_artists")
                     Toggle("Show Unknown Albums", isOn: $vm.showUnknownAlbums)
@@ -206,7 +447,9 @@ struct SettingsPanel: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                }
 
+                if category == .home {
                 Section("Home") {
                     Picker("Priority Folders", selection: $vm.priorityFoldersCount) {
                         ForEach(priorityFolderOptions, id: \.self) { count in
@@ -231,7 +474,7 @@ struct SettingsPanel: View {
                             } label: {
                                 priorityFolderLabel(
                                     title: String(localized: "Favorites"),
-                                    systemImage: "star.fill",
+                                    systemImage: FavoriteSymbolStyle.current.symbol(selected: true),
                                     priorityNumber: 1
                                 )
                             }
@@ -248,18 +491,20 @@ struct SettingsPanel: View {
                         }
                     }
                 }
+                }
 
+                if category == .recapped {
                 Section("Medio ReCapped") {
-                    Toggle("Medio ReCapped", isOn: medioReCappedBinding)
+                    Toggle("Record Listening History for Medio ReCapped", isOn: medioReCappedBinding)
                         .accessibilityIdentifier("settings_medio_recapped")
 
-                    Text("Medio ReCapped doesn’t send your data to any servers. All is stored locally on this device.")
+                    Text("Medio ReCapped is your music listening history. It saves song names and file paths, artist, album, genre, release year, start and end times, time listened, song duration, and whether a play completed. Reports summarize your listening. Everything stays on this device.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Button(action: exportMedioReCappedReports) {
                         HStack {
-                            Label("Export Medio ReCapped Text Files", systemImage: "doc.plaintext")
+                            Label("Generate Medio ReCapped Now", systemImage: "doc.plaintext")
                             Spacer()
                             if isExportingMedioReCapped {
                                 ProgressView()
@@ -273,13 +518,20 @@ struct SettingsPanel: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                }
 
+                if category == .storage {
+                Section("Library Sources") {
+                    Button("Device Library & External Servers", systemImage: "externaldrive") { router.present(.externalServerSettings) }
+                        .accessibilityIdentifier("settings_external_servers")
+                }
+                VideoCacheSettings()
                 Section("Library Snapshot") {
                     LibrarySnapshotStatusRow(libraryStore: container.libraryStore)
 
                     Button(action: makeMeLiviedIt) {
                         HStack {
-                            Label("Make It Lived In", systemImage: "wand.and.stars")
+                            Label("Update Library", systemImage: "arrow.clockwise")
                             Spacer()
                             if isMakingLivied {
                                 ProgressView()
@@ -298,7 +550,9 @@ struct SettingsPanel: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                }
 
+                if category == .storage {
                 Section("Cache") {
                     Button("Clear All Caches") {
                         do {
@@ -306,7 +560,7 @@ struct SettingsPanel: View {
                             Task { await refreshCacheUsage() }
                             showCacheAlert = true
                         } catch {
-                            AppLog.persistence.error("Caches could not be cleared: \(error.localizedDescription, privacy: .public)")
+                            AppLog.persistence.error("Caches could not be cleared: \(error.localizedDescription, privacy: .private)")
                             persistenceErrorMessage = String(localized: "Some cache files could not be cleared. Try again.")
                             showPersistenceError = true
                         }
@@ -316,13 +570,15 @@ struct SettingsPanel: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                }
 
+                if category == .lyrics {
                 Section {
                     Button {
                         router.present(.lyricsSettings)
                     } label: {
                         HStack {
-                            Label("Lyrics", systemImage: "music.note.list")
+                            Label("Lyrics", systemImage: "quote.bubble")
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -331,7 +587,33 @@ struct SettingsPanel: View {
                     }
                     .accessibilityIdentifier("settings_lyrics")
                 }
+                }
 
+                if category == .support {
+                    Section {
+                        NavigationLink("Open Source Licenses") {
+                            ScrollView {
+                                Text((Bundle.main.url(forResource: "ThirdPartyNotices", withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) }) ?? "")
+                                    .font(.footnote).textSelection(.enabled).padding(24)
+                            }.navigationTitle("Open Source Licenses")
+                        }
+                    }
+
+                Section {
+                    Button {
+                        reloading = true
+                        Task { @MainActor in
+                            defer { reloading = false }
+                            do { reloadStatus = try await container.reloadAllData { reloadStatus = $0 } }
+                            catch { reloadStatus = error.localizedDescription }
+                        }
+                    } label: {
+                        HStack { Label("Reload Data", systemImage: "arrow.triangle.2.circlepath"); Spacer(); if reloading { ProgressView() } }
+                    }.disabled(reloading)
+                    Text("Refreshes the library, assigns available lyrics, retries missing artwork, and processes pending music and online details once. Your internet and analysis settings still apply.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !reloadStatus.isEmpty { Text(reloadStatus).font(.caption).foregroundStyle(.secondary) }
+                }
                 Section {
                     Button {
                         router.present(.crashReportManager)
@@ -340,13 +622,18 @@ struct SettingsPanel: View {
                     }
                     .accessibilityIdentifier("settings_crash_report_manager")
                 }
+                }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Settings")
+            .navigationTitle(category?.title ?? String(localized: "Settings"))
+            .modifier(SettingsSearchModifier(text: $settingsSearch, enabled: category == nil))
             .alert("Caches Cleared", isPresented: $showCacheAlert) {
                 Button("OK") { }
             } message: {
                 Text("Artwork cache and library cache have been cleared.")
+            }
+            .fullScreenCover(isPresented: $showingRecap) {
+                if let recapImageURL { MedioRecapPreview(imageURL: recapImageURL) }
             }
             .alert("Medio ReCapped Export", isPresented: $showMedioReCappedAlert) {
                 Button("OK") { }
@@ -368,7 +655,7 @@ struct SettingsPanel: View {
             } message: {
                 Text("Turning this off stops new listening history from being recorded. If you delete the collected data, the saved listening history and generated ReCapped files will be removed from this device.")
             }
-            .alert("Make It Lived In", isPresented: $showLiviedAlert) {
+            .alert("Update Library", isPresented: $showLiviedAlert) {
                 Button("OK") { }
             } message: {
                 Text(liviedStatus)
@@ -454,7 +741,7 @@ struct SettingsPanel: View {
                 }
                 try deleteMedioReCappedReports()
             } catch {
-                AppLog.persistence.error("ReCapped data could not be deleted: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("ReCapped data could not be deleted: \(error.localizedDescription, privacy: .private)")
                 persistenceErrorMessage = String(localized: "Some ReCapped data could not be deleted. Try again.")
                 showPersistenceError = true
             }
@@ -563,7 +850,7 @@ struct SettingsPanel: View {
                 showLiviedAlert = true
             } catch {
                 isMakingLivied = false
-                liviedStatus = String(localized: "Make It Lived In failed: \(error.localizedDescription)")
+                liviedStatus = String(localized: "Couldn’t Update Library") + ": " + error.localizedDescription
                 showLiviedAlert = true
             }
         }
@@ -596,7 +883,7 @@ struct SettingsPanel: View {
 
     private func exportMedioReCappedReports() {
         isExportingMedioReCapped = true
-        medioReCappedExportStatus = String(localized: "Exporting Medio ReCapped text files...")
+        medioReCappedExportStatus = String(localized: "Creating your Medio ReCapped poster...")
         Task {
             do {
                 let exporter = MedioReCappedReportExporter(historyRepository: container.listeningHistoryRepository)
@@ -604,7 +891,8 @@ struct SettingsPanel: View {
                 await MainActor.run {
                     isExportingMedioReCapped = false
                     medioReCappedExportStatus = String(localized: "Saved to \(directory.path.appRelativeDisplayPath)")
-                    showMedioReCappedAlert = true
+                    recapImageURL = directory.appendingPathComponent("Medio ReCapped.png")
+                    showingRecap = true
                 }
             } catch {
                 await MainActor.run {
@@ -903,13 +1191,26 @@ struct CrashReportManagerPanel: View {
                 }
             }
 
+            if matchesCategory("performance memory cpu lag freeze analysis") {
+                Section("Performance Diagnostics") {
+                    Toggle("Collect Performance Diagnostics", isOn: $diagnostics.performanceEnabled)
+                    Text("Records operation durations, peak memory, CPU time, thermal state, and pending artwork and analysis jobs. Stored only on this device until you copy and share it.").font(.caption).foregroundStyle(.secondary)
+                    Button("Capture Performance Snapshot") { diagnostics.recordPerformance("Manual snapshot", elapsed: 0) }
+                        .disabled(!diagnostics.performanceEnabled)
+                    diagnosticEntries(diagnostics.performanceEntries, emptyMessage: String(localized: "No performance samples collected."))
+                    if !diagnostics.performanceEntries.isEmpty {
+                        Button("Copy Performance Diagnostics", systemImage: "doc.on.doc") { copy(formatted(diagnostics.performanceEntries), category: String(localized: "Performance Diagnostics")) }
+                        Button("Clear Performance Diagnostics", role: .destructive) { diagnostics.clearPerformance() }
+                    }
+                }
+            }
             if showsStorageSection {
                 Section {
                     DisclosureGroup(isExpanded: $storageExpanded) {
                         Toggle("Collect Storage Diagnostics", isOn: $diagnostics.storageEnabled)
                             .accessibilityIdentifier("diagnostics_storage_enabled")
 
-                        Text("Share this when files, folders, artwork, lyrics, imports, or the media library are missing, stale, duplicated, or failing to load. It contains device storage paths, file names, types, sizes, library counts, and the latest scan result.")
+                        Text("Records aggregate library counts and whether the latest scan succeeded.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -951,7 +1252,7 @@ struct CrashReportManagerPanel: View {
                         Toggle("Collect Internet Diagnostics", isOn: $diagnostics.internetEnabled)
                             .accessibilityIdentifier("diagnostics_internet_enabled")
 
-                        Text("Share this when an online artist search, license check, or image download fails. It records the search steps, services and URLs contacted, response status, downloaded byte counts, and errors. Downloaded image payloads are not duplicated in this log.")
+                        Text("Records artist-image lookup steps, service names, response codes, byte counts, and error codes.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -1007,17 +1308,6 @@ struct CrashReportManagerPanel: View {
                 }
             }
 
-            if matchesCategory("report bug github feedback contact ive got a feedback") {
-                Section {
-                    Link(destination: URL(string: "https://github.com/vojtblasko/Medio/issues/new")!) {
-                        Label("Report a Bug on GitHub", systemImage: "bubble.left.and.bubble.right")
-                    }
-                    .accessibilityIdentifier("diagnostics_feedback")
-                    Text("Opens a new GitHub issue. You can copy diagnostics above and include them in your report.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Crash Report & Bugs Manager")
@@ -1157,47 +1447,23 @@ struct CrashReportManagerPanel: View {
     }
 
     private func makeStorageDiagnosticsReport() -> String {
-        let fileManager = FileManager.default
-        let documentsURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first?.standardizedFileURL
+        let library = container.libraryStore
         var lines = [
             "Medio Storage Diagnostics",
-            "Generated: \(ISO8601DateFormatter().string(from: Date()))",
-            "Bundle identifier: \(Bundle.main.bundleIdentifier ?? "nil")",
-            "Documents path: \(documentsURL?.path ?? "nil")"
+            "Library item count: \(library.allItems.count)",
+            "Home item count: \(library.homeItems.count)",
+            "Song count: \(library.librarySongs.count)"
         ]
-
-        if let documentsURL {
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .typeIdentifierKey, .contentModificationDateKey]
-            do {
-                let items = try fileManager.contentsOfDirectory(
-                    at: documentsURL,
-                    includingPropertiesForKeys: Array(keys),
-                    options: []
-                ).sorted { $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending }
-                lines.append("Documents item count: \(items.count)")
-                for item in items.prefix(100) {
-                    let values = try? item.resourceValues(forKeys: keys)
-                    lines.append("- \(item.lastPathComponent) | \(values?.isDirectory == true ? "directory" : "file") | bytes=\(values?.fileSize.map(String.init) ?? "nil") | type=\(values?.typeIdentifier ?? "nil") | modified=\(values?.contentModificationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "nil")")
-                }
-                if items.count > 100 { lines.append("... \(items.count - 100) more item(s)") }
-            } catch {
-                lines.append("Documents read error: \(error.localizedDescription)")
-            }
-        }
-
-        lines.append("Library allItems count: \(container.libraryStore.allItems.count)")
-        lines.append("Library homeItems count: \(container.libraryStore.homeItems.count)")
-        lines.append("Library songs count: \(container.libraryStore.librarySongs.count)")
-        if let summary = container.libraryStore.lastStorageScanSummary {
-            lines.append("Last scan path: \(summary.documentsPath)")
+        if let summary = library.lastStorageScanSummary {
             lines.append("Last scan item count: \(summary.scannedItemCount)")
             lines.append("Last scan visible home count: \(summary.visibleHomeItemCount)")
             lines.append("Last scan media count: \(summary.mediaItemCount)")
-            lines.append("Last scan time: \(ISO8601DateFormatter().string(from: summary.refreshedAt))")
-        } else {
-            lines.append("Last scan: none")
         }
-        lines.append("Last scan error: \(container.libraryStore.lastStorageScanError ?? "nil")")
+        if library.lastStorageScanError != nil {
+            lines.append("Last scan: failed")
+        } else {
+            lines.append(library.lastStorageScanSummary == nil ? "Last scan: none" : "Last scan: succeeded")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -1208,7 +1474,10 @@ struct CrashReportManagerPanel: View {
     }
 
     private func copy(_ text: String, category: String) {
-        UIPasteboard.general.string = text
+        UIPasteboard.general.setItems(
+            [[UTType.plainText.identifier: text]],
+            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)]
+        )
         copiedMessage = "\(category) copied to the clipboard. No other category was included."
         showCopiedAlert = true
     }
@@ -1226,5 +1495,81 @@ private struct LibrarySnapshotStatusRow: View {
             return String(localized: "No snapshot yet")
         }
         return date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+
+
+enum SettingsCategory: String, CaseIterable, Identifiable {
+    case general, playback, lyrics, performance, library, home, sharing, privacy, recapped, storage, siri, support
+    var id: String { rawValue }
+    var title: String { switch self {
+    case .general: String(localized: "General")
+    case .playback: String(localized: "Playback & Appearance")
+    case .performance: String(localized: "Performance")
+    case .library: String(localized: "Library")
+    case .lyrics: String(localized: "Lyrics")
+    case .home: String(localized: "Home & Folders")
+    case .sharing: String(localized: "Local Audio Sharing")
+    case .privacy: String(localized: "Privacy & Internet")
+    case .recapped: String(localized: "Medio ReCapped")
+    case .storage: String(localized: "Storage & Maintenance")
+    case .siri: String(localized: "Siri & Shortcuts")
+    case .support: String(localized: "Help & Diagnostics")
+    } }
+    var subtitle: String { switch self {
+    case .general: String(localized: "Appearance and app language")
+    case .playback: "Player controls, gestures and appearance"
+    case .performance: "Idle vocal and music preparation"
+    case .library: String(localized: "Music organization and song analysis")
+    case .lyrics: String(localized: "Lyrics display, matching and translation")
+    case .home: "Priority folders and favorites"
+    case .sharing: "Wi-Fi sharing, connections and usage"
+    case .privacy: "Local data and network access"
+    case .recapped: "Listening history and export"
+    case .storage: String(localized: "Device library, servers, downloads and cache")
+    case .siri: "Voice controls and music search"
+    case .support: "Crash reports, bugs and diagnostics"
+    } }
+    var searchText: String { title + " " + subtitle + " " + keywords }
+    func matches(_ query: String) -> Bool {
+        query.split(whereSeparator: { $0.isWhitespace }).allSatisfy { searchText.localizedStandardContains(String($0)) }
+    }
+    private var keywords: String { switch self {
+    case .general: "English Czech German French Bulgarian Slovak language appearance system light dark white black"
+    case .playback: "battery low power mimic indicator songs albums artists colors animations animated artwork now playing background solid artwork liquid contrast tempo automix mix transitions crossfade lock screen artwork landscape modular controls edit long press swipe album release year"
+    case .performance: "performance idle vocals instruments background music separation preparation cpu battery"
+    case .library: "show unknown artists albums background analysis radio adaptive categories"
+    case .lyrics: "lyrics LRC SRT subtitles translation preview full screen controls matching"
+    case .home: "priority folders favorites pinned slots artwork"
+    case .sharing: "Wi-Fi local network TLS encryption certificate password port audio sharing"
+    case .privacy: "internet online MusicBrainz Wikimedia artist pictures images downloads ISRC genres tags categorization transferred bytes usage reset"
+    case .recapped: "listening history statistics export generate now text files delete data"
+    case .storage: "external servers sources device library remote Navidrome OpenSubsonic nickname login streaming downloads clear all caches disk snapshot refresh make it lived in artwork lyrics organize"
+    case .siri: "voice shortcuts play pause stop next previous shuffle repeat lyrics song album genre decade folder favorites"
+    case .support: "crash report bugs diagnostics logs storage internet clicks GitHub reload data performance memory cpu lag"
+    } }
+    var icon: String { switch self {
+    case .general: "gearshape"
+    case .playback: "play.circle"
+    case .performance: "cpu"
+    case .library: "music.note.list"
+    case .lyrics: "quote.bubble"
+    case .home: "folder"
+    case .sharing: "antenna.radiowaves.left.and.right"
+    case .privacy: "lock.shield"
+    case .recapped: "chart.bar"
+    case .storage: "internaldrive"
+    case .siri: "waveform"
+    case .support: "questionmark.circle"
+    } }
+}
+
+
+private struct SettingsSearchModifier: ViewModifier {
+    @Binding var text: String
+    let enabled: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled { content.searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Settings") }
+        else { content }
     }
 }

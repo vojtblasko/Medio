@@ -60,7 +60,7 @@ struct EditMetadataView: View {
                     }
                 }
             }
-            .navigationTitle(title)
+            .navigationTitle(fields.count == 1 ? fields[0].label : title)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -89,6 +89,11 @@ struct EditMetadataView: View {
                 setValue(value(for: field), for: field, in: &merged)
             }
             repository.saveOverride(merged, forMediaPath: path)
+            if fields.contains(.genre), var profile = try? MusicCategorizationStore.shared.load(path) {
+                profile.details.removeAll { $0.field == .genre && $0.source == .user }
+                if let genre = merged.genre { profile.details.append(MusicDetail(field: .genre, value: genre, source: .user)) }
+                try? MusicCategorizationStore.shared.save(profile, path: path)
+            }
         }
     }
 
@@ -113,6 +118,19 @@ struct EditMetadataView: View {
         case .album: target.album = value
         case .genre: target.genre = value
         case .year: target.year = value
+        }
+    }
+}
+
+
+extension EditableMetadataField {
+    func value(in override: VisualMetadataOverride?) -> String? {
+        switch self {
+        case .title: return override?.title
+        case .artist: return override?.artist
+        case .album: return override?.album
+        case .genre: return override?.genre
+        case .year: return override?.year
         }
     }
 }

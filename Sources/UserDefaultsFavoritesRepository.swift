@@ -19,7 +19,7 @@ final class UserDefaultsFavoritesRepository: FavoritesRepository {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             self.fileURL = dir.appendingPathComponent("favorites.v1.json")
         } catch {
-            AppLog.persistence.error("Favorites storage could not be prepared: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Favorites storage could not be prepared: \(error.localizedDescription, privacy: .private)")
             self.fileURL = nil
         }
     }
@@ -32,11 +32,11 @@ final class UserDefaultsFavoritesRepository: FavoritesRepository {
                 let values = try JSONDecoder().decode([String].self, from: data)
                 return Set(values.map(PersistedMediaPath.decode))
             } catch {
-                AppLog.persistence.error("Favorites file was corrupt; using the compatibility snapshot: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Favorites file was corrupt; using the compatibility snapshot: \(error.localizedDescription, privacy: .private)")
                 do {
                     try FileManager.default.removeItem(at: url)
                 } catch {
-                    AppLog.persistence.error("Corrupt favorites file could not be removed: \(error.localizedDescription, privacy: .public)")
+                    AppLog.persistence.error("Corrupt favorites file could not be removed: \(error.localizedDescription, privacy: .private)")
                 }
             }
         }

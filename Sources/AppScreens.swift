@@ -29,6 +29,18 @@ struct NativeBrowserOptionsMenu: View {
 /// branches require iOS 16. The legacy toolbar remains available on iOS 15.5.
 extension View {
     @ViewBuilder
+    func plainLeadingOptionsToolbar<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if #available(iOS 26.0, *) {
+            toolbar {
+                ToolbarItemGroup(placement: .navigationBarLeading) { content() }
+                    .sharedBackgroundVisibility(.hidden)
+            }
+        } else {
+            toolbar { ToolbarItemGroup(placement: .navigationBarLeading) { content() } }
+        }
+    }
+
+    @ViewBuilder
     func browserOptionsToolbar<Content: View>(showsSelection: Bool = false, @ViewBuilder content: () -> Content) -> some View {
         if #available(iOS 26.0, *) {
             toolbar {
@@ -103,7 +115,14 @@ enum BrowserOptionsMenu {
                                     title: (T) -> String, select: @escaping (T) -> Void) -> UIMenu {
         section(options.map { sort in
             let action = UIAction(title: title(sort), state: selected == sort ? .on : .off) { _ in select(sort) }
-            action.subtitle = selected == sort ? (ascending ? String(localized: "Ascending") : String(localized: "Descending")) : nil
+            if selected == sort {
+                let direction = ascending ? String(localized: "Ascending") : String(localized: "Descending")
+                if #available(iOS 16.0, *) {
+                    action.subtitle = direction
+                } else {
+                    action.title = "\(title(sort)) · \(direction)"
+                }
+            }
             return action
         })
     }
@@ -149,6 +168,7 @@ struct ToolbarGlassMenu<Content: View>: View {
                             width: usesCompactChrome ? 36 : ToolbarGlassControlMetrics.size,
                             height: usesCompactChrome ? 36 : ToolbarGlassControlMetrics.size
                         )
+                        .frame(width: ToolbarGlassControlMetrics.size, height: ToolbarGlassControlMetrics.size)
                         .contentShape(Circle())
                 }
                 .labelStyle(.iconOnly)
@@ -186,10 +206,11 @@ struct ToolbarGlassButton: View {
                         .font(iconFont)
                         .foregroundStyle(.primary)
                         .frame(width: controlSize, height: controlSize)
+                        .frame(width: ToolbarGlassControlMetrics.size, height: ToolbarGlassControlMetrics.size)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .frame(width: controlSize, height: controlSize)
+                .frame(width: ToolbarGlassControlMetrics.size, height: ToolbarGlassControlMetrics.size)
             }
         }
         .accessibilityLabel(accessibilityLabel)
@@ -259,7 +280,8 @@ enum HomePriorityLayoutMetrics {
     static let minimumColumnWidth: CGFloat = 156
     static let compactMinimumColumnWidth: CGFloat = 136
     static let iconSize: CGFloat = 44
-    static let compactIconSize: CGFloat = 36
+    static let compactIconSize: CGFloat = 32
+    static let backgroundDimOpacity = 0.65
 
     static func cardAspectRatio(contentWidth: CGFloat, compact: Bool) -> CGFloat {
         let width = max(1, contentWidth - 32)
@@ -269,8 +291,43 @@ enum HomePriorityLayoutMetrics {
     }
 }
 
-private struct LibraryLoadingStatusView: View {
+/// Use a blocking presentation on memory-constrained devices and a compact
+/// notice on newer hardware, consistently across device and server browsers.
+struct LibraryLoadingPresentation: ViewModifier {
+    let isLoading: Bool
+    var progress: LibraryScanProgress? = nil
+    var isUpdating = false
+    private var blocksContent: Bool {
+        (AppRuntime.isUITesting && ProcessInfo.processInfo.arguments.contains("-medioUITestLegacyLoading")) || ProcessInfo.processInfo.physicalMemory < 6 * 1_024 * 1_024 * 1_024
+    }
+    func body(content: Content) -> some View {
+        content
+            .allowsHitTesting(!(isLoading && blocksContent))
+            .accessibilityHidden(isLoading && blocksContent)
+            .overlay(alignment: blocksContent ? .center : .bottom) {
+                if isLoading {
+                    if blocksContent {
+                        LibraryLoadingStatusView(progress: progress, isUpdating: isUpdating)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+                            .accessibilityIdentifier("library_updating_screen")
+                    } else {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(isUpdating ? "Updating Library" : "Loading Library").font(.subheadline.weight(.medium))
+                        }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                            .padding(.horizontal, 16).padding(.bottom, UIDevice.current.userInterfaceIdiom == .phone ? 150 : 24)
+                            .accessibilityIdentifier("library_loading_notice")
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+    }
+}
+
+struct LibraryLoadingStatusView: View {
     let progress: LibraryScanProgress?
+    var isUpdating = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -278,12 +335,14 @@ private struct LibraryLoadingStatusView: View {
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
 
-            Text("Loading Library")
+            Text(isUpdating ? String(localized: "Updating Library") : String(localized: "Loading Library"))
                 .font(.headline)
                 .foregroundStyle(.primary)
 
             if let fractionCompleted {
                 VStack(spacing: 8) {
+                    Text(fractionCompleted, format: .percent.precision(.fractionLength(0))).font(.largeTitle.monospacedDigit().weight(.semibold))
+                        .accessibilityIdentifier("library_scan_percent")
                     ProgressView(value: fractionCompleted, total: 1)
                         .frame(maxWidth: 320)
                     Text(detailText)
@@ -304,12 +363,13 @@ private struct LibraryLoadingStatusView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Loading library")
+        .accessibilityLabel(isUpdating ? String(localized: "Updating Library") : String(localized: "Loading Library"))
         .accessibilityValue(detailText)
+        .accessibilityIdentifier("library_loading_status")
     }
 
     private var fractionCompleted: Double? {
-        progress?.fractionCompleted
+        progress?.fractionCompleted ?? (progress?.phase == .preparing ? 0 : nil)
     }
 
     private var detailText: String {
@@ -325,7 +385,7 @@ private struct LibraryLoadingStatusView: View {
                 let percent = Int(((progress.fractionCompleted ?? 0) * 100).rounded())
                 return String(localized: "\(percent)% complete — scanned \(progress.completedItemCount) of \(total)")
             }
-            return String(localized: "Scanning files")
+            return String(localized: "Scanning files") + " · \(progress.completedItemCount)"
         case .buildingIndex:
             return String(localized: "Building library")
         case .finishing:
@@ -334,16 +394,196 @@ private struct LibraryLoadingStatusView: View {
     }
 }
 
+/// Explicit layout avoids inheriting the description/Label alignment of an empty state.
+struct LibraryImportButton: View {
+    var isImporting = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if isImporting {
+                    ProgressView().tint(Color(uiColor: .systemBackground))
+                } else {
+                    Image(systemName: "square.and.arrow.down").accessibilityHidden(true)
+                }
+                Text(isImporting ? String(localized: "Importing Files…") : String(localized: "Import from Files"))
+                    .multilineTextAlignment(.center)
+            }
+            .font(.headline)
+            .foregroundStyle(Color(uiColor: .systemBackground))
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .center)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .tint(.primary)
+        .frame(maxWidth: 320, minHeight: 44)
+        .disabled(isImporting)
+        .accessibilityIdentifier("home_empty_import")
+    }
+}
+
+struct LibraryContentStateView: View {
+    @ObservedObject var store: LibraryStore
+    var query = ""
+    var isMusicLibrary = false
+    var isPreparingResults = false
+    var isImporting = false
+    var onImport: (() -> Void)?
+    var onRetry: (() -> Void)?
+
+    var body: some View {
+        Group {
+            if store.isLoading || store.loadState == .loading || (!store.hasLoadedSnapshot && store.loadState != .failed) {
+                Color.clear.frame(height: 1).preference(key: LibraryUpdatingPreferenceKey.self, value: true)
+            } else if isPreparingResults {
+                Color.clear.frame(height: 1).preference(key: LibraryUpdatingPreferenceKey.self, value: true)
+            } else if store.loadState == .failed {
+                CompatibleContentUnavailableView(
+                    store.hasLoadedSnapshot ? String(localized: "Couldn’t Update Library") : String(localized: "Couldn’t Load Library"),
+                    systemImage: "exclamationmark.triangle"
+                ) {
+                    Text(store.lastStorageScanError ?? String(localized: "Some library files could not be read. Try updating the library again."))
+                } actions: {
+                    if let onRetry {
+                        Button("Try Again", action: onRetry)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.large)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("library_error_state")
+            } else if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                CompatibleContentUnavailableView(String(localized: "No Matching Files"), systemImage: "magnifyingglass") {
+                    Text("Try another search or clear the current filter.")
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("library_no_results_state")
+            } else {
+                CompatibleContentUnavailableView(
+                    isMusicLibrary ? String(localized: "No Songs Yet") : String(localized: "No Files Yet"),
+                    systemImage: isMusicLibrary ? "music.note" : "folder"
+                ) {
+                    Text("Import audio or video, or add files to Medio in the Files app.")
+                } actions: {
+                    if let onImport { LibraryImportButton(isImporting: isImporting, action: onImport) }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("library_empty_state")
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct LibraryRefreshStatusView: View {
+    @ObservedObject var store: LibraryStore
+    let onRetry: () -> Void
+
+    var body: some View {
+        if store.isLoading || store.loadState == .failed {
+            HStack(alignment: .center, spacing: 12) {
+                if store.isLoading { ProgressView() }
+                else { Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary) }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(store.isLoading ? String(localized: "Updating Library") : String(localized: "Couldn’t Update Library"))
+                        .font(.subheadline.weight(.semibold))
+                    Text(store.isLoading ? String(localized: "Your library stays available while Medio checks for changes.")
+                         : store.lastStorageScanError ?? String(localized: "Some library files could not be read. Try updating the library again."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if !store.isLoading { Button("Try Again", action: onRetry).buttonStyle(.bordered) }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.regularMaterial)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("library_refresh_status")
+        }
+    }
+}
+
+/// Home and server directories share the same layout and display preferences.
+/// Source-specific actions stay with the caller (local files can also be moved).
+struct FileDirectoryBrowser<Header: View, StateView: View, Row: View, Icon: View, Tablet: View, Desktop: View>: View {
+    let items: [FileInfo]
+    let style: FileBrowserViewStyle
+    let iconSize: Double
+    var usesTabletCards = false
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let contentState: () -> StateView
+    @ViewBuilder let row: (FileInfo) -> Row
+    @ViewBuilder let icon: (FileInfo) -> Icon
+    @ViewBuilder let tablet: (FileInfo) -> Tablet
+    @ViewBuilder let desktop: () -> Desktop
+    @Environment(\.dynamicTypeSize) private var dynamicType
+
+    var body: some View {
+        if style == .desktop && !dynamicType.isAccessibilitySize {
+            desktop()
+        } else if style == .list && !usesTabletCards || dynamicType.isAccessibilitySize {
+            List {
+                header().listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16)).listRowSeparator(.hidden)
+                if items.isEmpty {
+                    contentState().listRowSeparator(.hidden)
+                } else {
+                    ForEach(items) { item in
+                        row(item)
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                            .listRowSeparator(.hidden)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .compatibleScrollContentBackgroundHidden()
+            .compatibleTopScrollContentMargin(8)
+            .environment(\.defaultMinListRowHeight, 0)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: usesTabletCards ? 30 : 22) {
+                    header()
+                    if items.isEmpty { contentState() }
+                    else {
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: usesTabletCards ? 28 : 22) {
+                            ForEach(items) { item in
+                                if usesTabletCards { tablet(item) }
+                                else { icon(item) }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, usesTabletCards ? 28 : 16)
+                .padding(.vertical, usesTabletCards ? 28 : 8)
+                .frame(maxWidth: usesTabletCards ? 1280 : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private var columns: [GridItem] {
+        usesTabletCards
+            ? [GridItem(.adaptive(minimum: 170, maximum: 240), spacing: 24)]
+            : [GridItem(.adaptive(minimum: FileBrowserIconSizing.gridMinimum(for: iconSize)), spacing: 12, alignment: .top)]
+    }
+}
+
 struct HomeScreen: View {
     @ObservedObject var vm: HomeViewModel
+    @ObservedObject private var sources = ExternalSourceStore.shared
+    @ObservedObject private var libraryStore: LibraryStore
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
     @Environment(\.medioUsesCompactRootChrome) private var usesCompactChrome
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.medioRootContentWidth) private var contentWidth
     @State private var isSelecting = false
     @State private var selectedItemIDs: Set<String> = []
     @State private var moveStatusMessage = ""
     @State private var showMoveStatus = false
     @State private var isMovingItems = false
+    @State private var isImporting = false
     @State private var folderDropFrames: [String: CGRect] = [:]
     @State private var activeFolderDropPath: String?
     @State private var showViewOptions = false
@@ -352,30 +592,21 @@ struct HomeScreen: View {
     @AppStorage("medio.home.viewStyle") private var browserViewStyle: FileBrowserViewStyle = .list
     @AppStorage(FileBrowserIconSizing.storageKey) private var browserIconSize = FileBrowserIconSizing.defaultSize
 
+    init(vm: HomeViewModel) {
+        self.vm = vm
+        self.libraryStore = vm.libraryStore
+    }
+
     private var selectedMovableIDs: [String] {
         selectedItemIDs.filter { !MedioShadowFolder.isFavorites($0) }.sorted()
     }
 
     private var priorityGridColumns: [GridItem] {
-        [
-            GridItem(
-                .adaptive(minimum: usesCompactChrome
-                    ? HomePriorityLayoutMetrics.compactMinimumColumnWidth
-                    : HomePriorityLayoutMetrics.minimumColumnWidth),
-                spacing: 12,
-                alignment: .top
-            )
-        ]
-    }
-
-    private var fileGridColumns: [GridItem] {
-        [GridItem(
-            .adaptive(
-                minimum: FileBrowserIconSizing.gridMinimum(for: browserIconSize)
-            ),
-            spacing: 12,
-            alignment: .top
-        )]
+        if dynamicTypeSize.isAccessibilitySize { return [GridItem(.flexible(), alignment: .top)] }
+        let minimum = usesCompactChrome ? HomePriorityLayoutMetrics.compactMinimumColumnWidth : HomePriorityLayoutMetrics.minimumColumnWidth
+        let fitting = max(1, Int((contentWidth - 32 + 12) / (minimum + 12)))
+        let columns = min(max(1, visiblePrioritySlots.count), fitting)
+        return Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: columns)
     }
 
     private var priorityGrid: some View {
@@ -384,29 +615,50 @@ struct HomeScreen: View {
         }
     }
 
+    private var visiblePrioritySlots: [HomePrioritySlot] {
+        guard sources.useDeviceLibrary else { return [] }
+        guard UIDevice.current.userInterfaceIdiom == .pad else { return vm.prioritySlots }
+        var includedEmpty = false
+        return vm.prioritySlots.filter { slot in
+            if case .empty = slot.content {
+                defer { includedEmpty = true }
+                return !includedEmpty
+            }
+            return true
+        }
+    }
+
     private var priorityCards: some View {
-        ForEach(vm.prioritySlots) { slot in
+        let slots = visiblePrioritySlots
+        return ForEach(slots) { slot in
             priorityButton(for: slot)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
+                .background {
+                    if slot.id == slots.first?.id {
+                        GeometryReader { geometry in
+                            Color.clear.preference(
+                                key: MedioPriorityCardAspectRatioPreferenceKey.self,
+                                value: geometry.size.width / priorityCardHeight
+                            )
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                }
         }
     }
 
     var body: some View {
         ScrollViewReader { proxy in
-            Group {
-                switch browserViewStyle {
-                case .icons:
-                    homeIconContent
-                case .list:
-                    homeListContent
-                case .desktop:
-                    homeDesktopContent
-                }
-            }
+            FileDirectoryBrowser(items: regularHomeItems, style: browserViewStyle, iconSize: browserIconSize,
+                usesTabletCards: browserViewStyle == .list && UIDevice.current.userInterfaceIdiom == .pad && !isSelecting && !regularHomeItems.isEmpty,
+                header: { homeDirectoryHeader }, contentState: { homeContentState },
+                row: libraryButton, icon: homeIconButton, tablet: homeTabletButton,
+                desktop: { homeDesktopContent })
             .rootChromeCollapseObserver { updateRootTitleCollapsed($0) }
             .searchable(
                 text: $vm.query,
-                placement: .navigationBarDrawer(displayMode: .automatic),
+                placement: dynamicTypeSize.isAccessibilitySize ? .toolbar : .navigationBarDrawer(displayMode: .automatic),
                 prompt: "Search"
             )
             .textInputAutocapitalization(.never)
@@ -437,6 +689,9 @@ struct HomeScreen: View {
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !regularHomeItems.isEmpty { LibraryRefreshStatusView(store: libraryStore, onRetry: refreshLibrary) }
+        }
         .compatibleRootPageTitle("Home", isCollapsed: isRootTitleCollapsed)
         .browserOptionsToolbar(showsSelection: isSelecting) { mainToolbar }
         .alert("Move", isPresented: $showMoveStatus) {
@@ -449,7 +704,7 @@ struct HomeScreen: View {
         }
         .refreshable {
             do { _ = try await container.refreshLivedInLibrary() }
-            catch { refreshError = String(localized: "Make It Lived In failed: \(error.localizedDescription)") }
+            catch { refreshError = String(localized: "Couldn’t Update Library") + ": " + error.localizedDescription }
         }
         .alert("Operation Failed", isPresented: Binding(
             get: { refreshError != nil }, set: { if !$0 { refreshError = nil } }
@@ -480,131 +735,71 @@ struct HomeScreen: View {
         }
     }
 
-    private var homeListContent: some View {
-        List {
-            if !vm.prioritySlots.isEmpty {
-                Text("Priority Folders")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-                    .id(HomeScrollTopAnchor.id)
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
-                    .listRowSeparator(.hidden)
-
+    private var homeDirectoryHeader: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            homeScrollTopAnchor
+            if !visiblePrioritySlots.isEmpty {
+                Text("Priority Folders").font(.headline).foregroundStyle(.secondary)
                 priorityGrid
-                .padding(.vertical, 4)
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 8, trailing: 16))
-                .listRowSeparator(.hidden)
             }
-
-            if container.settingsStore.priorityFoldersCount > 0 {
-                Text("Files")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-                    .if(vm.prioritySlots.isEmpty) {
-                        $0.id(HomeScrollTopAnchor.id)
-                    }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
-                    .listRowSeparator(.hidden)
+            if sources.useDeviceLibrary && container.settingsStore.priorityFoldersCount > 0 {
+                Text("Files").font(.headline).foregroundStyle(.secondary).padding(.top, 8)
             }
-
-            if vm.filteredItems.isEmpty {
-                Group {
-                    if container.libraryStore.isLoading {
-                        LibraryLoadingStatusView(progress: container.libraryStore.loadingProgress)
-                    } else {
-                        CompatibleContentUnavailableView(
-                            vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Files") : String(localized: "No Results"),
-                            systemImage: "folder"
-                        ) {
-                            Text(homeEmptyStateDescription)
-                        }
-                    }
-                }
-                .if(vm.prioritySlots.isEmpty && container.settingsStore.priorityFoldersCount == 0) {
-                    $0.id(HomeScrollTopAnchor.id)
-                }
-                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-            } else {
-                ForEach(Array(vm.filteredItems.enumerated()), id: \.element.id) { index, item in
-                    homeFileRow(for: item)
-                        .if(index == 0 && vm.prioritySlots.isEmpty && container.settingsStore.priorityFoldersCount == 0) {
-                            $0.id(HomeScrollTopAnchor.id)
-                        }
-                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                        .listRowSeparator(.hidden)
-                    }
-                }
         }
-        .listStyle(.plain)
-        .compatibleScrollContentBackgroundHidden()
-        .compatibleTopScrollContentMargin(8)
-        .environment(\.defaultMinListRowHeight, 0)
     }
 
-    private var homeIconContent: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 22) {
-                homeScrollTopAnchor
-
-                if !vm.prioritySlots.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Priority Folders")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                        priorityGrid
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    if container.settingsStore.priorityFoldersCount > 0 {
-                        Text("Files")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if vm.filteredItems.isEmpty {
-                        if container.libraryStore.isLoading {
-                            LibraryLoadingStatusView(progress: container.libraryStore.loadingProgress)
-                                .frame(maxWidth: .infinity)
-                        } else {
-                            CompatibleContentUnavailableView(
-                                vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Files") : String(localized: "No Results"),
-                                systemImage: "folder"
-                            ) {
-                                Text(homeEmptyStateDescription)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                    } else {
-                        LazyVGrid(columns: fileGridColumns, alignment: .leading, spacing: 22) {
-                            ForEach(vm.filteredItems) { item in
-                                homeIconButton(for: item)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+    private func homeTabletButton(for item: FileInfo) -> some View {
+        Button { openHomeItem(item) } label: {
+            TabletMediaCard(path: item.id, title: item.displayName, subtitle: item.isMoviePresentation ? "" : item.author ?? "",
+                symbol: item.isDirectory ? "folder.fill" : item.fileType == .video ? (item.isMoviePresentation ? "film" : "play.rectangle") : "music.note", folder: item.isDirectory)
         }
-        .background(Color.clear)
+        .buttonStyle(.plain).accessibilityLabel(item.displayName)
+        .accessibilityIdentifier(HomeServerIdentity.id(item.id).map { "source_server_" + $0.uuidString } ?? "file_item_\(item.displayName)")
+        .onDrag { dragProvider(for: item) }
+        .nativeFolderDropDestination(path: item.id, enabled: item.isDirectory && !MedioShadowFolder.isFavorites(item.id) && HomeServerIdentity.id(item.id) == nil, isTargeted: activeFolderDropPath == item.id)
+        .contextMenu { homeItemContextMenu(for: item) }
+    }
+
+    private var regularHomeItems: [FileInfo] {
+        let query = vm.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let servers = sources.activeServers.filter { query.isEmpty || $0.title.localizedStandardContains(query) }.map {
+            FileInfo(id: HomeServerIdentity.path($0.id), isDirectory: true, displayName: $0.title,
+                     author: String(localized: "Server"), album: nil, localizedTypeDescription: String(localized: "Server"))
+        }
+        return servers + (sources.useDeviceLibrary ? vm.filteredItems.filter { $0.id != CollectionStore.savedID } : [])
+    }
+
+    private var homeContentState: some View {
+        LibraryContentStateView(store: libraryStore, query: vm.query,
+            isPreparingResults: vm.isFiltering, isImporting: isImporting,
+            onImport: { Task { await importFilesFromPicker() } }, onRetry: refreshLibrary)
+    }
+
+    private func refreshLibrary() {
+        Task { await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository)) }
     }
 
     private var homeDesktopContent: some View {
         DesktopFileCanvas(
-            items: vm.filteredItems,
-            librarySongs: container.libraryStore.librarySongs,
+            items: regularHomeItems,
+            librarySongs: libraryStore.librarySongs,
             storageContainerPath: AppFileRoot.documentsPath ?? "medio://desktop/home",
             filesystemContainerPath: AppFileRoot.documentsPath,
             defaultDropTitle: String(localized: "Drop in Home"),
             emptyTitle: vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "No Files") : String(localized: "No Results"),
             emptySystemImage: "folder",
-            isLoading: container.libraryStore.isLoading,
-            loadingProgress: container.libraryStore.loadingProgress,
+            onEmptyImport: vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? { Task { await importFilesFromPicker() } } : nil,
+            isLoading: libraryStore.isLoading,
+            loadingProgress: libraryStore.loadingProgress,
+            libraryStore: libraryStore,
+            query: vm.query,
+            isPreparingResults: vm.isFiltering,
+            isImporting: isImporting,
+            onRetry: refreshLibrary,
             isSelecting: isSelecting,
             selectedItemIDs: selectedItemIDs,
             isMovable: isMovableHomeItem,
-            isFolderDropEnabled: { $0.isDirectory && !MedioShadowFolder.isFavorites($0.id) },
+            isFolderDropEnabled: { $0.isDirectory && !MedioShadowFolder.isFavorites($0.id) && HomeServerIdentity.id($0.id) == nil },
             onOpen: openHomeItem,
             dragPaths: dragPaths,
             makeMenu: homeItemMenu,
@@ -619,14 +814,14 @@ struct HomeScreen: View {
             LazyVStack(alignment: .leading, spacing: 10) {
                 homeScrollTopAnchor
 
-                if !vm.prioritySlots.isEmpty {
+                if !visiblePrioritySlots.isEmpty {
                     Text("Priority Folders")
                         .font(.headline)
                         .foregroundStyle(.secondary)
                     priorityGrid
                 }
 
-                if container.settingsStore.priorityFoldersCount > 0 {
+                if sources.useDeviceLibrary && container.settingsStore.priorityFoldersCount > 0 {
                     Text("Files")
                         .font(.headline)
                         .foregroundStyle(.secondary)
@@ -636,10 +831,6 @@ struct HomeScreen: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
-    }
-
-    private func homeFileRow(for item: FileInfo) -> some View {
-        libraryButton(for: item)
     }
 
     @ViewBuilder
@@ -665,8 +856,9 @@ struct HomeScreen: View {
             UIMenu(children: [
                 BrowserOptionsMenu.section([
                     BrowserOptionsMenu.action("Select", "checkmark.circle") { isSelecting = true },
+                    BrowserOptionsMenu.action("New Playlist", "text.badge.plus") { router.present(.createPlaylist) },
                     BrowserOptionsMenu.action(String(localized: "New Folder"), "folder.badge.plus") { router.present(.createFolder(parentPath: nil)) },
-                    BrowserOptionsMenu.action("Import Files", "square.and.arrow.down") { Task { await importFilesFromPicker() } },
+                    BrowserOptionsMenu.action("Import from Files", "square.and.arrow.down", enabled: !isImporting) { Task { await importFilesFromPicker() } },
                     BrowserOptionsMenu.action("Settings", "gearshape") { router.present(.settings) }
                 ]),
                 BrowserOptionsMenu.views(selected: browserViewStyle) { browserViewStyle = $0 },
@@ -691,14 +883,14 @@ struct HomeScreen: View {
                         isMovable: isMovableHomeItem(item)
                     )
                 } else {
-                    MediaItemRow(item: item, librarySongs: container.libraryStore.librarySongs)
+                    MediaItemRow(item: item, librarySongs: libraryStore.librarySongs)
                 }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.displayName)
-        .accessibilityIdentifier("file_item_\(item.displayName)")
+        .accessibilityIdentifier(HomeServerIdentity.id(item.id).map { "source_server_" + $0.uuidString } ?? "file_item_\(item.displayName)")
         .onDrag {
             dragProvider(for: item)
         } preview: {
@@ -706,7 +898,7 @@ struct HomeScreen: View {
         }
         .nativeFolderDropDestination(
             path: item.id,
-            enabled: item.isDirectory && !MedioShadowFolder.isFavorites(item.id),
+            enabled: item.isDirectory && !MedioShadowFolder.isFavorites(item.id) && HomeServerIdentity.id(item.id) == nil,
             isTargeted: activeFolderDropPath == item.id
         )
         .contextMenu {
@@ -720,7 +912,7 @@ struct HomeScreen: View {
         } label: {
             FileBrowserIconTile(
                 item: item,
-                librarySongs: container.libraryStore.librarySongs,
+                librarySongs: libraryStore.librarySongs,
                 isSelecting: isSelecting,
                 isSelected: selectedItemIDs.contains(item.id),
                 isMovable: isMovableHomeItem(item),
@@ -731,7 +923,7 @@ struct HomeScreen: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.displayName)
-        .accessibilityIdentifier("file_item_\(item.displayName)")
+        .accessibilityIdentifier(HomeServerIdentity.id(item.id).map { "source_server_" + $0.uuidString } ?? "file_item_\(item.displayName)")
         .onDrag {
             dragProvider(for: item)
         } preview: {
@@ -739,7 +931,7 @@ struct HomeScreen: View {
         }
         .nativeFolderDropDestination(
             path: item.id,
-            enabled: item.isDirectory && !MedioShadowFolder.isFavorites(item.id),
+            enabled: item.isDirectory && !MedioShadowFolder.isFavorites(item.id) && HomeServerIdentity.id(item.id) == nil,
             isTargeted: activeFolderDropPath == item.id
         )
         .contextMenu {
@@ -750,6 +942,10 @@ struct HomeScreen: View {
     private func openHomeItem(_ item: FileInfo) {
         if isSelecting {
             toggleSelection(for: item)
+        } else if let serverID = HomeServerIdentity.id(item.id) {
+            router.push(.externalServer(id: serverID))
+        } else if item.id == CollectionStore.savedID {
+            router.push(.saved)
         } else if MedioShadowFolder.isFavorites(item.id) {
             router.push(.favorites)
         } else if item.isDirectory {
@@ -761,8 +957,12 @@ struct HomeScreen: View {
 
     @ViewBuilder
     private func homeItemContextMenu(for item: FileInfo) -> some View {
-        if MedioShadowFolder.isFavorites(item.id) {
-            Button("About Favorites", systemImage: "star") {
+        if HomeServerIdentity.id(item.id) != nil {
+            CollectionBookmarkButton(entry: .folder(item.id, name: item.displayName))
+            Button("About Server", systemImage: "info.circle") { router.present(.fileAbout(path: item.id)) }
+            Button("Server Settings", systemImage: "gearshape") { router.present(.externalServerSettings) }
+        } else if MedioShadowFolder.isFavorites(item.id) {
+            Button("About Favorites", systemImage: "info.circle") {
                 router.present(.favoritesAbout)
             }
         } else {
@@ -770,24 +970,43 @@ struct HomeScreen: View {
                 isSelecting = true
                 selectedItemIDs = [item.id]
             }
+            if item.isDirectory {
+                CollectionBookmarkButton(entry: .folder(item.id, name: item.displayName))
+            }
             Button(item.medioAboutActionTitle, systemImage: "info.circle") {
-                router.present(.fileAbout(path: item.id))
+                if item.id.hasPrefix("medio://playlist/") { router.push(.folder(path: item.id)) }
+                else { router.present(.fileAbout(path: item.id)) }
             }
             Button("Move", systemImage: "folder") {
                 router.presentMoveItems([item.id])
             }
             if !selectedMovableIDs.isEmpty {
-                Button("Move Selected", systemImage: "folder.badge.person.crop") {
+                Button("Move Selected", systemImage: "folder") {
                     router.presentMoveItems(selectedMovableIDs)
                 }
             }
+            if item.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: item.id)) } }
         }
     }
 
     private func homeItemMenu(for item: FileInfo) -> UIMenu {
+        if let serverID = HomeServerIdentity.id(item.id) {
+            return UIMenu(children: [
+                UIAction(title: String(localized: "About Server"), image: UIImage(systemName: "info.circle")) { _ in router.present(.fileAbout(path: item.id)) },
+                UIAction(title: String(localized: "Save"), image: UIImage(systemName: "bookmark")) { _ in CollectionStore.shared.toggle(.folder(item.id, name: item.displayName)) },
+                UIAction(title: String(localized: "Download"), image: UIImage(systemName: "arrow.down.circle")) { _ in Task { do { let connection = try ExternalSourceStore.shared.connection(serverID); try await RemoteDownloads.shared.downloadDirectory(connection: connection, location: .root) } catch { refreshError = error.localizedDescription } } },
+                UIAction(title: String(localized: "Server Settings"), image: UIImage(systemName: "gearshape")) { _ in router.present(.externalServerSettings) }
+            ])
+        }
+        if item.id.hasPrefix("medio://playlist/") {
+            return UIMenu(children: [
+                UIAction(title: "Open Playlist", image: UIImage(systemName: "square.stack")) { _ in router.push(.folder(path: item.id)) },
+                UIAction(title: "Bookmark", image: UIImage(systemName: "bookmark")) { _ in CollectionStore.shared.toggle(.folder(item.id, name: item.displayName)) }
+            ])
+        }
         if MedioShadowFolder.isFavorites(item.id) {
             return UIMenu(children: [
-                UIAction(title: String(localized: "About Favorites"), image: UIImage(systemName: "star")) { _ in
+                UIAction(title: String(localized: "About Favorites"), image: UIImage(systemName: "info.circle")) { _ in
                     router.present(.favoritesAbout)
                 }
             ])
@@ -806,9 +1025,12 @@ struct HomeScreen: View {
             }
         ]
         if !selectedMovableIDs.isEmpty {
-            actions.append(UIAction(title: String(localized: "Move Selected"), image: UIImage(systemName: "folder.badge.person.crop")) { _ in
+            actions.append(UIAction(title: String(localized: "Move Selected"), image: UIImage(systemName: "folder")) { _ in
                 router.presentMoveItems(selectedMovableIDs)
             })
+        }
+        if item.fileType == .music {
+            actions.append(UIAction(title: String(localized: "Create Radio Station"), image: UIImage(systemName: "dot.radiowaves.left.and.right")) { _ in router.present(.radio(path: item.id)) })
         }
         return UIMenu(children: actions)
     }
@@ -838,8 +1060,8 @@ struct HomeScreen: View {
             } label: {
                 HomePrioritySlotCard(
                     slot: slot,
-                    librarySongs: container.libraryStore.librarySongs,
-                    libraryItems: container.libraryStore.allItems,
+                    librarySongs: libraryStore.librarySongs,
+                    libraryItems: libraryStore.allItems,
                     settingsStore: container.settingsStore,
                     isSelecting: isSelecting,
                     isSelected: item.map { selectedItemIDs.contains($0.id) } ?? false,
@@ -852,12 +1074,11 @@ struct HomeScreen: View {
             .accessibilityLabel(priorityAccessibilityLabel(for: slot))
             .environment(\.medioUsesCompactRootChrome, usesCompactChrome)
         }
-        .frame(height: priorityCardHeight, alignment: .top)
+        .frame(height: dynamicTypeSize.isAccessibilitySize && !isPrioritySlotImageOnly(slot) ? nil : priorityCardHeight, alignment: .top)
         .background {
-            // Keep glass in the grid's SwiftUI hierarchy, outside the per-card UIKit hosts.
             if !isPrioritySlotImageOnly(slot) {
-                Color.clear
-                    .liquidGlassCard(cornerRadius: usesCompactChrome ? 14 : 16)
+                RoundedRectangle(cornerRadius: usesCompactChrome ? 14 : 16, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
                     .opacity(isSelecting && item == nil ? 0.62 : 1)
             }
         }
@@ -872,22 +1093,24 @@ struct HomeScreen: View {
         usesCompactChrome ? HomePriorityLayoutMetrics.compactTextCardHeight : HomePriorityLayoutMetrics.textCardHeight
     }
 
+    private func settingsStoreShowsFolder(_ slot: Int) -> Bool { container.settingsStore.showsPriorityFolder(slot) }
+
     private func openPrioritySlot(_ slot: HomePrioritySlot) {
-        guard !isPrioritySlotImageOnly(slot) else { return }
         switch slot.content {
         case .favorites:
             router.push(.favorites)
-        case .folder(let item, _):
-            router.push(.folder(path: item.id))
+        case .folder(let item, let storageSlot):
+            if settingsStoreShowsFolder(storageSlot) { router.push(.folder(path: item.id)) }
+            else { router.present(.prioritySlotAbout(slot: storageSlot)) }
         case .empty(let storageSlot):
-            router.present(.priorityFolderPicker(slot: storageSlot))
+            router.present(.prioritySlotAbout(slot: storageSlot))
         }
     }
 
     private func priorityMenu(for slot: HomePrioritySlot) -> UIMenu {
         switch slot.content {
         case .favorites:
-            return UIMenu(children: [UIAction(title: String(localized: "About Favorites"), image: UIImage(systemName: "star")) { _ in
+            return UIMenu(children: [UIAction(title: String(localized: "About Favorites"), image: UIImage(systemName: "info.circle")) { _ in
                 router.present(.favoritesAbout)
             }])
         case .folder(let item, let storageSlot):
@@ -898,7 +1121,7 @@ struct HomeScreen: View {
                 UIAction(title: String(localized: "Change Folder"), image: UIImage(systemName: "folder")) { _ in
                     router.present(.priorityFolderPicker(slot: storageSlot))
                 },
-                UIAction(title: String(localized: "Make Image"), image: UIImage(systemName: "photo")) { _ in
+                UIAction(title: String(localized: "Priority Background"), image: UIImage(systemName: "photo")) { _ in
                     router.present(.prioritySlotAbout(slot: storageSlot))
                 },
                 UIAction(
@@ -920,7 +1143,7 @@ struct HomeScreen: View {
                 UIAction(title: String(localized: "Choose Folder"), image: UIImage(systemName: "folder")) { _ in
                     router.present(.priorityFolderPicker(slot: storageSlot))
                 },
-                UIAction(title: String(localized: "Make Image"), image: UIImage(systemName: "photo")) { _ in
+                UIAction(title: String(localized: "Priority Background"), image: UIImage(systemName: "photo")) { _ in
                     router.present(.prioritySlotAbout(slot: storageSlot))
                 }
             ]
@@ -974,15 +1197,12 @@ struct HomeScreen: View {
         case .favorites:
             return false
         case .folder(_, let storageSlot), .empty(let storageSlot):
-            // A missing or unreadable image renders as a text card, so its sizing and
-            // interactions must use that same fallback instead of reserving image height.
-            return container.settingsStore.isPrioritySlotImageOnly(storageSlot)
-                && VisualArtworkOverrideStore.image(at: container.settingsStore.prioritySlotArtworkPath(at: storageSlot)) != nil
+            return !container.settingsStore.showsPriorityFolder(storageSlot)
         }
     }
 
     private func isMovableHomeItem(_ item: FileInfo) -> Bool {
-        !MedioShadowFolder.isFavorites(item.id)
+        !item.id.hasPrefix("medio://") && !MedioShadowFolder.isFavorites(item.id) && HomeServerIdentity.id(item.id) == nil
     }
 
     private func toggleSelection(for item: FileInfo) {
@@ -1004,11 +1224,11 @@ struct HomeScreen: View {
             return String(localized: "No file, album, artist, or folder matches this search.")
         }
 
-        if let error = container.libraryStore.lastStorageScanError {
+        if let error = libraryStore.lastStorageScanError {
             return String(localized: "Storage refresh failed: \(error)")
         }
 
-        if let summary = container.libraryStore.lastStorageScanSummary {
+        if let summary = libraryStore.lastStorageScanSummary {
             if summary.scannedItemCount == 0 {
                 return String(localized: "Storage was scanned, but Medio found no files in On My iPhone > Medio.")
             }
@@ -1029,7 +1249,7 @@ struct HomeScreen: View {
         let paths = dragPaths(for: item)
         return makeMoveItemProvider(items: dragFileInfos(
             paths: paths,
-            knownItems: container.libraryStore.allItems + [item]
+            knownItems: libraryStore.allItems + [item]
         ))
     }
 
@@ -1049,18 +1269,27 @@ struct HomeScreen: View {
     }
 
     private func importFilesFromPicker() async {
+        guard !isImporting else { return }
+        isImporting = true
+        defer { isImporting = false }
         do {
             let urls = try await container.documentPickingService.pickFile(
                 contentTypes: [.item],
                 allowsMultipleSelection: true
             )
-            let importedURLs = try await ImportDocumentsUseCase().execute(urls: urls)
-            guard !importedURLs.isEmpty else {
-                moveStatusMessage = String(localized: "No files were imported.")
+            let result = try await ImportDocumentsUseCase().executeBatch(urls: urls)
+            if !result.failures.isEmpty {
+                moveStatusMessage = result.failures.map { "\($0.source.lastPathComponent): \($0.message)" }.joined(separator: "\n")
                 showMoveStatus = true
+            }
+            guard !result.completed.isEmpty else {
+                if result.failures.isEmpty {
+                    moveStatusMessage = String(localized: "No files were imported.")
+                    showMoveStatus = true
+                }
                 return
             }
-            await container.libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
+            await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
         } catch SystemUIError.cancelled {
             return
         } catch {
@@ -1074,7 +1303,7 @@ struct HomeScreen: View {
             switch result {
             case .success(let importedURLs):
                 guard !importedURLs.isEmpty else { return }
-                await container.libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
+                await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
             case .failure(let error):
                 moveStatusMessage = error.localizedDescription
                 showMoveStatus = true
@@ -1092,7 +1321,7 @@ struct HomeScreen: View {
                 showMoveStatus = true
                 return
             }
-            await container.libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
+            await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
             let failedSourcePaths = Set(result.failures.map { $0.source.standardizedFileURL.path })
             let movedSourcePaths = paths.filter {
                 !failedSourcePaths.contains(URL(fileURLWithPath: $0).standardizedFileURL.path)
@@ -1128,7 +1357,7 @@ struct FileBrowserIconTile: View {
                 tileArtwork
 
                 Text(item.displayName)
-                    .font(usesCardBackground ? .subheadline : .system(size: 15, weight: .regular))
+                    .font(.subheadline)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(usesCardBackground ? .center : .leading)
                     .lineLimit(2)
@@ -1159,6 +1388,7 @@ struct FileBrowserIconTile: View {
     }
 
     private var subtitle: String {
+        if item.isMoviePresentation { return "" }
         if !item.isDirectory,
            item.fileType == .music || item.fileType == .video,
            let author = item.author?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1199,9 +1429,9 @@ struct FileBrowserIconTile: View {
                 FolderArtworkView(path: item.id, librarySongs: librarySongs, size: size, cornerRadius: 8)
             case .music:
                 if showsNowPlayingVisualizer {
-                    NowPlayingAudioVisualizerArtwork(
+                    LivePlaybackArtwork(
                         isPlaying: playbackStore.isPlaying,
-                        levels: playbackStore.audioLevels,
+                        spectrum: playbackStore.spectrum,
                         size: size,
                         cornerRadius: 8
                     )
@@ -1209,7 +1439,7 @@ struct FileBrowserIconTile: View {
                     SongArtworkView(path: item.id, size: size, cornerRadius: 8)
                 }
             case .video:
-                SongArtworkView(path: item.id, size: size, cornerRadius: 8, fallbackSystemImage: "film.fill")
+                SongArtworkView(path: item.id, size: size, cornerRadius: 8, fallbackSystemImage: item.isMoviePresentation ? "film" : "play.rectangle")
             case .lyrics:
                 fileSymbol("doc.text.fill", color: .orange, size: size)
             case .unrecognized:
@@ -1240,6 +1470,25 @@ private struct DesktopCanvasFrameReader: View {
     }
 }
 
+/// Free-positioned files need explicit viewport culling; a ZStack is otherwise eager.
+struct DesktopViewportIndex {
+    private let bandHeight: CGFloat = 512
+    private var bands: [Int: [FileInfo]] = [:]
+    private(set) var maximumY: CGFloat = 0
+    init(items: [FileInfo] = [], positions: [String: CGPoint] = [:]) {
+        for item in items {
+            guard let position = positions[item.id] else { continue }
+            bands[Int(floor(position.y / bandHeight)), default: []].append(item)
+            maximumY = max(maximumY, position.y)
+        }
+    }
+    func items(in range: ClosedRange<CGFloat>) -> [FileInfo] {
+        let lower = max(0, Int(floor(range.lowerBound / bandHeight)))
+        let upper = max(lower, Int(floor(range.upperBound / bandHeight)))
+        return (lower...upper).flatMap { bands[$0] ?? [] }
+    }
+}
+
 struct DesktopFileCanvas<Header: View>: View {
     private let tileSize = CGSize(width: 112, height: 126)
     private let itemSpacing: CGFloat = 14
@@ -1251,8 +1500,15 @@ struct DesktopFileCanvas<Header: View>: View {
     let defaultDropTitle: String
     let emptyTitle: String
     let emptySystemImage: String
+    let showsEmptyState: Bool
+    let onEmptyImport: (() -> Void)?
     let isLoading: Bool
     let loadingProgress: LibraryScanProgress?
+    let libraryStore: LibraryStore?
+    let query: String
+    let isPreparingResults: Bool
+    let isImporting: Bool
+    let onRetry: (() -> Void)?
     let isSelecting: Bool
     let selectedItemIDs: Set<String>
     let isMovable: (FileInfo) -> Bool
@@ -1263,9 +1519,12 @@ struct DesktopFileCanvas<Header: View>: View {
     let onMove: ([String], String) -> Void
     let onImport: (Result<[URL], Error>, String) -> Void
     let onSpringLoad: (String) -> Void
+    let onItemAppear: (FileInfo) -> Void
     let header: Header
 
     @State private var positions: [String: CGPoint] = [:]
+    @State private var viewportIndex = DesktopViewportIndex()
+    @State private var activeDraggedItem: FileInfo?
     @State private var canvasFrame = CGRect.zero
     @State private var folderDropFrames: [String: CGRect] = [:]
     @State private var activeFolderDropPath: String?
@@ -1278,8 +1537,15 @@ struct DesktopFileCanvas<Header: View>: View {
         defaultDropTitle: String,
         emptyTitle: String,
         emptySystemImage: String,
+        showsEmptyState: Bool = true,
+        onEmptyImport: (() -> Void)? = nil,
         isLoading: Bool = false,
         loadingProgress: LibraryScanProgress? = nil,
+        libraryStore: LibraryStore? = nil,
+        query: String = "",
+        isPreparingResults: Bool = false,
+        isImporting: Bool = false,
+        onRetry: (() -> Void)? = nil,
         isSelecting: Bool,
         selectedItemIDs: Set<String>,
         isMovable: @escaping (FileInfo) -> Bool,
@@ -1290,6 +1556,7 @@ struct DesktopFileCanvas<Header: View>: View {
         onMove: @escaping ([String], String) -> Void,
         onImport: @escaping (Result<[URL], Error>, String) -> Void,
         onSpringLoad: @escaping (String) -> Void,
+        onItemAppear: @escaping (FileInfo) -> Void = { _ in },
         @ViewBuilder header: () -> Header
     ) {
         self.items = items
@@ -1299,8 +1566,15 @@ struct DesktopFileCanvas<Header: View>: View {
         self.defaultDropTitle = defaultDropTitle
         self.emptyTitle = emptyTitle
         self.emptySystemImage = emptySystemImage
+        self.showsEmptyState = showsEmptyState
+        self.onEmptyImport = onEmptyImport
         self.isLoading = isLoading
         self.loadingProgress = loadingProgress
+        self.libraryStore = libraryStore
+        self.query = query
+        self.isPreparingResults = isPreparingResults
+        self.isImporting = isImporting
+        self.onRetry = onRetry
         self.isSelecting = isSelecting
         self.selectedItemIDs = selectedItemIDs
         self.isMovable = isMovable
@@ -1311,6 +1585,7 @@ struct DesktopFileCanvas<Header: View>: View {
         self.onMove = onMove
         self.onImport = onImport
         self.onSpringLoad = onSpringLoad
+        self.onItemAppear = onItemAppear
         self.header = header()
     }
 
@@ -1321,18 +1596,30 @@ struct DesktopFileCanvas<Header: View>: View {
                     header
 
                     ZStack(alignment: .topLeading) {
-                        if items.isEmpty {
-                            if isLoading {
-                                LibraryLoadingStatusView(progress: loadingProgress)
+                        if items.isEmpty && showsEmptyState {
+                            if let libraryStore {
+                                LibraryContentStateView(store: libraryStore, query: query,
+                                    isPreparingResults: isPreparingResults, isImporting: isImporting,
+                                    onImport: onEmptyImport, onRetry: onRetry)
+                                    .frame(width: viewport.size.width)
+                                    .padding(.top, 40)
+                            } else if isLoading {
+                                Color.clear.frame(height: 1).preference(key: LibraryUpdatingPreferenceKey.self, value: true)
                                     .frame(width: viewport.size.width)
                                     .padding(.top, 40)
                             } else {
-                                CompatibleContentUnavailableView(emptyTitle, systemImage: emptySystemImage)
+                                CompatibleContentUnavailableView(emptyTitle, systemImage: emptySystemImage) {
+                                    EmptyView()
+                                } actions: {
+                                    if let onEmptyImport {
+                                        LibraryImportButton(action: onEmptyImport)
+                                    }
+                                }
                                     .frame(width: viewport.size.width)
                                     .padding(.top, 40)
                             }
                         } else {
-                            ForEach(items) { item in
+                            ForEach(visibleItems(viewport: viewport.frame(in: .global))) { item in
                                 desktopItem(item, canvasWidth: viewport.size.width)
                             }
                         }
@@ -1387,12 +1674,14 @@ struct DesktopFileCanvas<Header: View>: View {
         NativeDesktopItemInteractionHost(
             makeMenu: { makeMenu(item) },
             onDragChanged: { globalPoint in
+                if activeDraggedItem?.id != item.id { activeDraggedItem = item }
                 activeFolderDropPath = hoveredFolder(
                     at: globalPoint,
                     excluding: Set(dragPaths(item))
                 )
             },
             onDragEnded: { globalPoint in
+                defer { activeDraggedItem = nil }
                 let paths = dragPaths(item)
                 if let destinationPath = hoveredFolder(at: globalPoint, excluding: Set(paths)) {
                     moveIntoFolder(paths: paths, destinationPath: destinationPath)
@@ -1402,6 +1691,7 @@ struct DesktopFileCanvas<Header: View>: View {
                 activeFolderDropPath = nil
             },
             onDragCancelled: {
+                activeDraggedItem = nil
                 activeFolderDropPath = nil
             }
         ) {
@@ -1422,6 +1712,8 @@ struct DesktopFileCanvas<Header: View>: View {
             .accessibilityLabel(item.displayName)
             .accessibilityIdentifier("file_item_\(item.displayName)")
         }
+        .modifier(RemoteDownloadRowPresentation(identity: item.id))
+        .modifier(RemoteAvailabilityPresentation(identity: item.id))
         .frame(width: tileSize.width, height: tileSize.height)
         .nativeFolderDropDestination(
             path: item.id,
@@ -1429,6 +1721,7 @@ struct DesktopFileCanvas<Header: View>: View {
             isTargeted: activeFolderDropPath == item.id
         )
         .position(clampedPosition(for: item.id, canvasWidth: canvasWidth))
+        .onAppear { onItemAppear(item) }
     }
 
     private func synchronizePositions(canvasWidth: CGFloat) {
@@ -1451,6 +1744,7 @@ struct DesktopFileCanvas<Header: View>: View {
         }
 
         positions = next
+        viewportIndex = DesktopViewportIndex(items: items, positions: next)
         if !additions.isEmpty {
             MedioDesktopPositionStore.set(
                 additions,
@@ -1488,9 +1782,17 @@ struct DesktopFileCanvas<Header: View>: View {
         )
     }
 
+    private func visibleItems(viewport: CGRect) -> [FileInfo] {
+        guard !positions.isEmpty else { return Array(items.prefix(48)) }
+        let top = viewport.minY - canvasFrame.minY
+        var visible = viewportIndex.items(in: (top - tileSize.height * 2)...(top + viewport.height + tileSize.height * 2))
+        // Keep the native drag host alive while its file scrolls outside the viewport.
+        if let activeDraggedItem, !visible.contains(where: { $0.id == activeDraggedItem.id }) { visible.append(activeDraggedItem) }
+        return visible
+    }
+
     private func canvasHeight(minimum: CGFloat) -> CGFloat {
-        let lowestItem = positions.values.map(\.y).max() ?? 0
-        return max(minimum, lowestItem + tileSize.height / 2 + 32)
+        max(minimum, viewportIndex.maximumY + tileSize.height / 2 + 32)
     }
 
     private func pin(paths: [String], at globalPoint: CGPoint) {
@@ -1521,6 +1823,7 @@ struct DesktopFileCanvas<Header: View>: View {
         }
 
         positions.merge(updates, uniquingKeysWith: { _, latest in latest })
+        viewportIndex = DesktopViewportIndex(items: items, positions: positions)
         MedioDesktopPositionStore.set(
             updates,
             in: storageContainerPath,
@@ -1533,6 +1836,7 @@ struct DesktopFileCanvas<Header: View>: View {
         guard !movedPaths.isEmpty else { return }
         MedioDesktopPositionStore.remove(itemPaths: movedPaths, from: storageContainerPath)
         positions = positions.filter { !movedPaths.contains($0.key) }
+        viewportIndex = DesktopViewportIndex(items: items, positions: positions)
         onMove(movedPaths, destinationPath)
     }
 
@@ -1546,7 +1850,7 @@ struct DesktopFileCanvas<Header: View>: View {
 }
 
 let medioInternalMovePayloadType = UTType(
-    exportedAs: "com.vojtech.medio.internal-move-paths",
+    exportedAs: "com.medio.app.internal-move-paths",
     conformingTo: .json
 )
 let medioInternalMovePayloadTypeIdentifier = medioInternalMovePayloadType.identifier
@@ -1643,11 +1947,10 @@ func makeMoveItemProvider(items: [FileInfo]) -> NSItemProvider {
         return provider
     }
 
-    // SwiftUI's DropInfo must be able to see this representation to validate a native drop.
-    // Other apps use the standard file representation registered above.
+    // Absolute paths and Medio metadata are available only to in-app drops.
     provider.registerDataRepresentation(
         forTypeIdentifier: medioInternalMovePayloadTypeIdentifier,
-        visibility: .all
+        visibility: .ownProcess
     ) { completion in
         completion(data, nil)
         return nil
@@ -1834,7 +2137,7 @@ struct SelectableMediaItemRow: View {
                     .lineLimit(nil)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
-                if !item.isDirectory, let author = item.author, !author.isEmpty {
+                if !item.isDirectory, !item.isMoviePresentation, let author = item.author, !author.isEmpty {
                     Text(author)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -2063,7 +2366,8 @@ final class NativeDesktopItemInteractionHostingController<Content: View>:
         _ interaction: UIContextMenuInteraction,
         configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
-        UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+        MedioHaptics.impact()
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             self?.makeMenu()
         }
     }
@@ -2118,8 +2422,9 @@ struct NativeGridItemInteractionHost<Content: View>: UIViewControllerRepresentab
         if let height = proposal.height {
             return CGSize(width: width, height: height)
         }
-        let fitting = uiViewController.sizeThatFits(in: CGSize(width: width, height: 180))
-        return CGSize(width: width, height: min(180, max(88, fitting.height)))
+        let heightLimit: CGFloat = uiViewController.traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? 1_000 : 180
+        let fitting = uiViewController.sizeThatFits(in: CGSize(width: width, height: heightLimit))
+        return CGSize(width: width, height: min(heightLimit, max(88, fitting.height)))
     }
 }
 
@@ -2194,7 +2499,8 @@ final class NativeGridItemInteractionHostingController<Content: View>:
         _ interaction: UIContextMenuInteraction,
         configurationForMenuAtLocation location: CGPoint
     ) -> UIContextMenuConfiguration? {
-        UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+        MedioHaptics.impact()
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
             self?.makeMenu()
         }
     }
@@ -2235,11 +2541,10 @@ private struct NativeFolderDropDestinationModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: NativeFolderDropFramePreferenceKey.self,
-                        value: enabled ? path.map { [$0: proxy.frame(in: .global)] } ?? [:] : [:]
-                    )
+                if enabled, let path {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: NativeFolderDropFramePreferenceKey.self, value: [path: proxy.frame(in: .global)])
+                    }
                 }
             }
             .overlay {
@@ -2824,13 +3129,19 @@ private struct HomePrioritySlotCard: View {
     let libraryItems: [FileInfo]
     @ObservedObject var settingsStore: SettingsStore
     @Environment(\.medioUsesCompactRootChrome) private var usesCompactChrome
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var backgroundImage: UIImage?
+    private var storageSlot: Int? {
+        switch slot.content { case .favorites: nil; case .folder(_, let index), .empty(let index): index }
+    }
+    private var backgroundPath: String? { storageSlot.flatMap { settingsStore.showsPriorityBackground($0) ? settingsStore.prioritySlotArtworkPath(at: $0) : nil } }
     let isSelecting: Bool
     let isSelected: Bool
     let isMovable: Bool
 
     var body: some View {
         Group {
-            if let imageOnlyArtwork {
+            if let imageOnlyArtwork, storageSlot.map({ settingsStore.showsPriorityBackground($0) }) == true {
                 GeometryReader { proxy in
                     Image(uiImage: imageOnlyArtwork)
                         .resizable()
@@ -2841,30 +3152,40 @@ private struct HomePrioritySlotCard: View {
                 }
                 .frame(height: textCardHeight)
                 .clipShape(RoundedRectangle(cornerRadius: usesCompactChrome ? 14 : 16))
-            } else {
-                HStack(alignment: .top, spacing: usesCompactChrome ? 8 : 10) {
-                    artwork
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title)
-                            .font(usesCompactChrome ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        Text(subtitle)
-                            .font(usesCompactChrome ? .caption2 : .caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .multilineTextAlignment(.leading)
+            } else if let backgroundImage {
+                Group {
+                    if storageSlot.map({ settingsStore.showsPriorityFolder($0) }) != false {
+                        cardContent(overImage: true)
+                    } else {
+                        Color.clear.frame(height: textCardHeight)
                     }
-                    .layoutPriority(1)
                 }
-                .padding(usesCompactChrome ? 8 : 12)
+                .frame(maxWidth: .infinity, minHeight: textCardHeight,
+                       maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : textCardHeight)
+                .background {
+                    GeometryReader { proxy in
+                        Image(uiImage: backgroundImage).resizable().scaledToFill()
+                            .frame(width: proxy.size.width, height: proxy.size.height).clipped()
+                            .overlay(Color.black.opacity(storageSlot.map { settingsStore.priorityBackgroundIsDimmed(at: $0) } == true ? HomePriorityLayoutMetrics.backgroundDimOpacity : 0))
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if isSelecting && isMovable {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(.white).padding(6)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: usesCompactChrome ? 14 : 16))
+            } else if storageSlot.map({ !settingsStore.showsPriorityFolder($0) }) == true {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.title2).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).frame(height: textCardHeight)
+            } else {
+                cardContent(overImage: false)
                 .frame(
                     maxWidth: .infinity,
                     minHeight: textCardHeight,
-                    maxHeight: textCardHeight,
+                    maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : textCardHeight,
                     alignment: .topLeading
                 )
                 .overlay(alignment: .topTrailing) {
@@ -2879,6 +3200,30 @@ private struct HomePrioritySlotCard: View {
                 .opacity(isSelecting && !isMovable ? 0.62 : 1)
             }
         }
+        .task(id: backgroundPath) { backgroundImage = VisualArtworkOverrideStore.image(at: backgroundPath) }
+    }
+
+    private func cardContent(overImage: Bool) -> some View {
+        HStack(alignment: .center, spacing: usesCompactChrome ? 8 : 10) {
+            artwork
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(usesCompactChrome ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                    .foregroundStyle(overImage ? Color.white : Color.primary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                Text(subtitle)
+                    .font(usesCompactChrome ? .caption2 : .caption)
+                    .foregroundStyle(overImage ? Color.white.opacity(0.9) : Color.secondary)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+            }
+            .multilineTextAlignment(.leading)
+            .layoutPriority(1)
+            .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+            Spacer(minLength: 0)
+        }
+        .padding(usesCompactChrome ? 8 : 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .shadow(color: overImage ? .black.opacity(0.65) : .clear, radius: 3, y: 1)
     }
 
     private var textCardHeight: CGFloat {
@@ -2902,8 +3247,8 @@ private struct HomePrioritySlotCard: View {
         case .folder(_, let slot), .empty(let slot):
             storageSlot = slot
         }
-        guard settingsStore.isPrioritySlotImageOnly(storageSlot) else { return nil }
-        return VisualArtworkOverrideStore.image(at: settingsStore.prioritySlotArtworkPath(at: storageSlot))
+        guard !settingsStore.showsPriorityFolder(storageSlot) else { return nil }
+        return backgroundImage
     }
 
     @ViewBuilder
@@ -2956,28 +3301,21 @@ private struct HomePrioritySlotCard: View {
     }
 
     private func fileCount(in folderPath: String) -> Int {
-        let normalizedFolderPath = URL(fileURLWithPath: folderPath).standardizedFileURL.path
-        let prefix = normalizedFolderPath.hasSuffix("/") ? normalizedFolderPath : normalizedFolderPath + "/"
-        let indexedCount = libraryItems.filter { item in
-            guard !item.isDirectory else { return false }
-            return URL(fileURLWithPath: item.id).standardizedFileURL.path.hasPrefix(prefix)
-        }.count
-        if indexedCount > 0 { return indexedCount }
-        let children = (try? FileManager.default.contentsOfDirectory(
-            at: URL(fileURLWithPath: normalizedFolderPath, isDirectory: true),
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        return children.filter { url in
-            (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true
-        }.count
+        let prefix = folderPath.hasSuffix("/") ? folderPath : folderPath + "/"
+        return libraryItems.reduce(0) { count, item in count + (!item.isDirectory && item.id.hasPrefix(prefix) ? 1 : 0) }
     }
+
 }
 
 struct LibraryScreen: View {
     @ObservedObject var vm: LibraryViewModel
+    @ObservedObject private var libraryStore: LibraryStore
+    @ObservedObject private var sources = ExternalSourceStore.shared
+    @ObservedObject private var online = OnlineAccessStore.shared
+    @StateObject private var remoteLibrary = UnifiedLibraryModel()
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var artistImageInternetEnabled = false
     @State private var isSelecting = false
     @State private var selectedItemIDs: Set<String> = []
@@ -2985,177 +3323,324 @@ struct LibraryScreen: View {
     @State private var importStatusMessage = ""
     @State private var showImportStatus = false
     @State private var isRootTitleCollapsed = false
+    @State private var retry = UUID()
+    @State private var displayedRows: [RemoteCatalogKind: [LibraryDisplayEntry]] = [:]
+    @AppStorage("medio.library.grid") private var libraryGrid = false
+    @State private var gallerySection = 0
+
+    init(vm: LibraryViewModel) {
+        self.vm = vm
+        self.libraryStore = vm.libraryStore
+    }
+    private var hasServers: Bool { !sources.libraryServers.isEmpty }
+    private var showsGallery: Bool { libraryGrid && !isSelecting && !dynamicTypeSize.isAccessibilitySize }
+    private var galleryKind: RemoteCatalogKind { gallerySection == 0 ? .albums : (gallerySection == 1 ? .artists : .songs) }
+    private var request: String {
+        "\(sources.revision)/\(sources.useDeviceLibrary)/\(online.masterEnabled)/\(vm.query)/\(gallerySection)/\(retry)"
+    }
+    private var localSongs: [FileInfo] { sources.useDeviceLibrary ? vm.filteredSongs : [] }
+    private var isEmpty: Bool { rows(.artists).isEmpty && rows(.albums).isEmpty && rows(.songs).isEmpty }
+    private func rows(_ kind: RemoteCatalogKind) -> [LibraryDisplayEntry] { displayedRows[kind] ?? [] }
+    /// Build and sort once per source update, rather than while every cell renders.
+    private func rebuildRows(sort requestedSort: HomeSortBy? = nil, ascending requestedAscending: Bool? = nil) {
+        var snapshot: [RemoteCatalogKind: [LibraryDisplayEntry]] = [:]
+        if sources.useDeviceLibrary {
+            snapshot[.artists] = vm.filteredArtists.map(LibraryDisplayEntry.artist)
+            snapshot[.albums] = vm.filteredAlbums.map(LibraryDisplayEntry.album)
+            snapshot[.songs] = vm.filteredSongs.map(LibraryDisplayEntry.song)
+        }
+        if hasServers {
+            for entry in remoteLibrary.entries where entry.kind != .songs || entry.item.isVideo != true { snapshot[entry.kind, default: []].append(.remote(entry)) }
+            for kind in RemoteCatalogKind.allCases {
+                snapshot[kind] = LibraryDisplayOrdering.sorted(LibraryDisplayEntry.unified(snapshot[kind] ?? []),
+                    by: requestedSort ?? container.settingsStore.homeSortBy,
+                    ascending: requestedAscending ?? container.settingsStore.homeSortAscending)
+            }
+        }
+        displayedRows = snapshot
+    }
+    private func refreshLibrary() {
+        retry = UUID()
+        guard sources.useDeviceLibrary else { return }
+        Task { await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository)) }
+    }
+    private func loadServers() async {
+        var connections: [ServerConnection] = [], errors: [UUID: String] = [:]
+        for server in sources.libraryServers {
+            do { connections.append(try sources.connection(server.id)) }
+            catch { errors[server.id] = error.localizedDescription }
+        }
+        await remoteLibrary.load(connections: connections, connectionErrors: errors,
+            query: vm.query.trimmingCharacters(in: .whitespacesAndNewlines),
+            kind: galleryKind)
+    }
 
     var body: some View {
+        Group {
+            if !sources.useDeviceLibrary && !hasServers {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        CompatibleContentUnavailableView(String(localized: "No library sources selected"), systemImage: "books.vertical")
+                        Text("Enable Device Library or Display in Library Tab for a server. All enabled servers remain available from Home.")
+                            .foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("Manage Library Sources") { router.present(.externalServerSettings) }
+                    }.padding(24)
+                }
+            } else if isEmpty && !isSelecting && !hasServers {
+                ScrollView {
+                    LibraryContentStateView(store: libraryStore, query: vm.query, isMusicLibrary: true,
+                        isPreparingResults: vm.isFiltering, isImporting: isImporting,
+                        onImport: { Task { await importFilesFromPicker() } }, onRetry: refreshLibrary)
+                        .padding(.vertical, 24)
+                }
+            } else if showsGallery {
+                tabletGallery
+            } else {
+                libraryList
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(showsGallery ? "library_grid" : "unified_music_library")
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !isSelecting && !showsGallery { libraryCategoryPicker.padding(.horizontal, 16).padding(.vertical, 8).frame(maxWidth: .infinity).background(Color(uiColor: .systemBackground)) }
+        }
+        .preference(key: LibraryUpdatingPreferenceKey.self,
+                    value: libraryStore.isLoading || remoteLibrary.loading)
+        .refreshable {
+            retry = UUID()
+            if sources.useDeviceLibrary {
+                await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository))
+            }
+        }
+        .rootChromeCollapseObserver { updateRootTitleCollapsed($0) }
+        .searchable(text: $vm.query, placement: dynamicTypeSize.isAccessibilitySize ? .toolbar : .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+        .neutralCollectionChrome()
+        .compatibleRootPageTitle("Library", isCollapsed: isRootTitleCollapsed)
+        .browserOptionsToolbar(showsSelection: isSelecting) { libraryToolbar }
+        .alert("Import from Files", isPresented: $showImportStatus) {
+            Button("OK", role: .cancel) { }
+        } message: { Text(importStatusMessage) }
+        .onChange(of: sources.revision) { _ in resetSourcePresentation() }
+        .onChange(of: sources.useDeviceLibrary) { _ in resetSourcePresentation() }
+        .task(id: request) { await loadServers() }
+        .onAppear {
+            artistImageInternetEnabled = container.settingsStore.appCanConnectToInternet
+            rebuildRows()
+        }
+        .onChange(of: vm.filteredArtists) { _ in rebuildRows() }
+        .onChange(of: vm.filteredAlbums) { _ in rebuildRows() }
+        .onChange(of: vm.filteredSongs) { _ in rebuildRows() }
+        .onChange(of: remoteLibrary.entries) { _ in rebuildRows() }
+        .onReceive(container.settingsStore.$appCanConnectToInternet) { artistImageInternetEnabled = $0 }
+        .onReceive(container.settingsStore.$homeSortBy.combineLatest(container.settingsStore.$homeSortAscending)) { selection in
+            rebuildRows(sort: selection.0, ascending: selection.1)
+        }
+    }
+
+    private var libraryList: some View {
         List {
             if isSelecting {
                 Section("Songs") {
-                    ForEach(vm.filteredSongs) { song in
-                        Button {
-                            toggleSelection(for: song)
-                        } label: {
-                            SelectableMediaItemRow(
-                                item: song,
-                                isSelected: selectedItemIDs.contains(song.id),
-                                isMovable: true
-                            )
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(song.displayName)
-                        .contextMenu {
-                            Button(song.medioAboutActionTitle, systemImage: "info.circle") {
-                                router.present(.fileAbout(path: song.id))
-                            }
-                        }
+                    ForEach(localSongs) { song in
+                        Button { toggleSelection(for: song) } label: {
+                            SelectableMediaItemRow(item: song, isSelected: selectedItemIDs.contains(song.id), isMovable: true)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityLabel(song.displayName)
+                            .contextMenu { entryMenu(.song(song)) }
                     }
                 }
             } else {
-                if !vm.filteredArtists.isEmpty {
-                    Section("Artists") {
-                        ForEach(vm.filteredArtists) { artist in
-                            Button {
-                                router.push(.artist(name: artist.name))
-                            } label: {
-                                ArtistRow(artist: artist, canFetchProfileImage: artistImageInternetEnabled)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(artist.name)
-                            .contextMenu {
-                                Button("About Artist", systemImage: "person") {
-                                    router.present(.artistAbout(name: artist.name))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !vm.filteredAlbums.isEmpty {
-                    Section("Albums") {
-                        ForEach(vm.filteredAlbums) { album in
-                            Button {
-                                router.push(.album(name: album.name))
-                            } label: {
-                                AlbumRow(album: album)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(album.name)
-                            .contextMenu {
-                                Button("About \(album.name)", systemImage: "rectangle.stack") {
-                                    router.present(.albumAbout(name: album.name))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !vm.filteredSongs.isEmpty {
-                    Section("Songs") {
-                        ForEach(vm.filteredSongs) { song in
-                            Button {
-                                Task {
-                                    await vm.playSong(song)
-                                }
-                            } label: {
-                                MediaItemRow(item: song, librarySongs: container.libraryStore.librarySongs)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(song.displayName)
-                            .medioNativeDrag(song)
-                            .contextMenu {
-                                Button(song.medioAboutActionTitle, systemImage: "info.circle") {
-                                    router.present(.fileAbout(path: song.id))
-                                }
-                            }
-                        }
-                    }
+                collectionSection(galleryKind == .artists ? "Artists" : (galleryKind == .albums ? "Albums" : "Songs"), kind: galleryKind)
+                if rows(galleryKind).isEmpty && !remoteLibrary.loading && !vm.isFiltering {
+                    CompatibleContentUnavailableView(
+                        vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "Library Empty") : String(localized: "No Results"),
+                        systemImage: "books.vertical")
                 }
             }
-
-            if vm.filteredArtists.isEmpty && vm.filteredAlbums.isEmpty && vm.filteredSongs.isEmpty {
-                CompatibleContentUnavailableView(
-                    vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "Library Empty") : String(localized: "No Results"),
-                    systemImage: "books.vertical"
-                )
+        }.listStyle(.plain)
+    }
+    @ViewBuilder private func collectionSection(_ title: LocalizedStringKey, kind: RemoteCatalogKind) -> some View {
+        let entries = rows(kind)
+        if !entries.isEmpty {
+            Section {
+                ForEach(entries) { entry in entryButton(entry) }
+                loadMore(kind)
             }
         }
-        .compactAwareInsetGroupedListStyle()
-        .rootChromeCollapseObserver { updateRootTitleCollapsed($0) }
-        .searchable(text: $vm.query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
-        .compatibleRootPageTitle("Library", isCollapsed: isRootTitleCollapsed)
-        .browserOptionsToolbar(showsSelection: isSelecting) { libraryToolbar }
-        .alert("Import Files", isPresented: $showImportStatus) {
-            Button("OK", role: .cancel) { }
-        } message: {
-            Text(importStatusMessage)
+    }
+    @ViewBuilder private func entryButton(_ entry: LibraryDisplayEntry) -> some View {
+        if case .song(let song) = entry {
+            Button { open(entry) } label: {
+                LibraryDisplayRow(entry: entry, librarySongs: libraryStore.librarySongs, canFetchProfileImage: artistImageInternetEnabled)
+            }.buttonStyle(.plain).accessibilityLabel(entry.title).accessibilityIdentifier("unified_item_" + entry.id)
+                .medioNativeDrag(song).contextMenu { entryMenu(entry) }
+        } else {
+            Button { open(entry) } label: {
+                LibraryDisplayRow(entry: entry, librarySongs: libraryStore.librarySongs, canFetchProfileImage: artistImageInternetEnabled)
+            }.buttonStyle(.plain).accessibilityLabel(entry.title).accessibilityIdentifier("unified_item_" + entry.id)
+                .contextMenu { entryMenu(entry) }
         }
-        .onAppear {
-            artistImageInternetEnabled = container.settingsStore.appCanConnectToInternet
-            ArtistProfileDebugLog.write("library screen appeared artistImageInternetEnabled=\(artistImageInternetEnabled)")
+    }
+    private func open(_ entry: LibraryDisplayEntry) {
+        switch entry {
+        case .artist(let value): router.push(.artist(name: value.name))
+        case .album(let value):
+            if let artist = value.songs.first?.albumArtist ?? value.songs.first?.author { router.push(.artistAlbum(artistName: artist, albumName: value.name)) }
+            else { router.push(.album(name: value.name)) }
+        case .song(let song) where !hasServers: Task { await vm.playSong(song) }
+        case .remote(let remote) where remote.kind == .artists:
+            router.push(.artist(name: remote.item.title))
+        case .remote(let remote) where remote.kind == .albums:
+            if let artist = remote.item.artist { router.push(.artistAlbum(artistName: artist, albumName: remote.item.title)) } else { router.push(.album(name: remote.item.title)) }
+        default:
+            guard let media = entry.mediaItem else { return }
+            let queue = rows(.songs).compactMap(\.mediaItem).map {
+                MusicIdentity.preferredPlaybackItem($0, deviceSongs: libraryStore.librarySongs)
+            }
+            guard let index = rows(.songs).compactMap(\.mediaItem).firstIndex(where: { $0.id == media.id }) else { return }
+            Task { await container.playbackService.setQueue(queue, startAt: index); await container.playbackService.play() }
         }
-        .onReceive(container.settingsStore.$appCanConnectToInternet) { isEnabled in
-            artistImageInternetEnabled = isEnabled
-            ArtistProfileDebugLog.write("library screen internet flag changed artistImageInternetEnabled=\(isEnabled)")
+    }
+    @ViewBuilder private func entryMenu(_ entry: LibraryDisplayEntry) -> some View {
+        switch entry {
+        case .artist(let artist):
+            CollectionBookmarkButton(entry: .artist(artist.name))
+            Button("About Artist", systemImage: "info.circle") { router.present(.artistAbout(name: artist.name)) }
+        case .album(let album):
+            CollectionBookmarkButton(entry: .album(album.name))
+            Button("About Album", systemImage: "info.circle") { router.present(.albumAbout(name: album.name)) }
+        case .song(let song):
+            Button(song.medioAboutActionTitle, systemImage: "info.circle") { router.present(.fileAbout(path: song.id)) }
+            if song.fileType == .music {
+                Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: song.id)) }
+            }
+        case .remote(let remote):
+            if remote.kind == .songs, let media = entry.mediaItem {
+                Button("About Media", systemImage: "info.circle") { router.present(.fileAbout(path: media.id)) }
+                Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: media.id)) }
+            }
         }
     }
 
+    private var libraryCategoryPicker: some View {
+        Picker("Library", selection: $gallerySection) {
+            Text("Albums").tag(0)
+            Text("Artists").tag(1)
+            Text("Songs").tag(2)
+        }.pickerStyle(.segmented).frame(maxWidth: 420)
+            .accessibilityIdentifier("library_category_picker")
+    }
+
+    private var tabletGallery: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                libraryCategoryPicker
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 240), spacing: gallerySection == 2 ? 24 : 18)], alignment: .leading, spacing: gallerySection == 2 ? 6 : 24) {
+                    ForEach(rows(galleryKind)) { entry in galleryButton(entry) }
+                }
+                loadMore(galleryKind)
+                if rows(galleryKind).isEmpty && !remoteLibrary.loading {
+                    CompatibleContentUnavailableView(String(localized: "No Results"), systemImage: "music.note")
+                        .frame(maxWidth: .infinity, minHeight: 240)
+                }
+            }.padding(16).frame(maxWidth: 1280, alignment: .leading).frame(maxWidth: .infinity)
+        }.background(Color(uiColor: .systemGroupedBackground).opacity(0.45)).accessibilityIdentifier("library_grid")
+    }
+    @ViewBuilder private func galleryButton(_ entry: LibraryDisplayEntry) -> some View {
+        if case .song(let song) = entry {
+            Button { open(entry) } label: { galleryCard(entry) }
+                .buttonStyle(.plain).accessibilityLabel(entry.title).accessibilityIdentifier("unified_item_" + entry.id)
+                .medioNativeDrag(song).contextMenu { entryMenu(entry) }
+        } else {
+            Button { open(entry) } label: { galleryCard(entry) }
+                .buttonStyle(.plain).accessibilityLabel(entry.title).accessibilityIdentifier("unified_item_" + entry.id)
+                .contextMenu { entryMenu(entry) }
+        }
+    }
+    @ViewBuilder private func galleryCard(_ entry: LibraryDisplayEntry) -> some View {
+        switch entry {
+        case .album(let album):
+            TabletMediaCard(path: album.songs.first?.id, title: localizedMediaPlaceholder(album.name), subtitle: album.songs.first?.author ?? String(localized: "Albums"), symbol: "square.stack")
+        case .artist(let artist):
+            VStack(spacing: 10) {
+                GeometryReader { geometry in
+                    ArtistProfileArtworkView(artistName: artist.name, canFetchOnline: artistImageInternetEnabled, size: geometry.size.width, cornerRadius: geometry.size.width / 2)
+                }.aspectRatio(1, contentMode: .fit)
+                Text(artist.name).font(.headline).lineLimit(2)
+            }.frame(maxWidth: .infinity)
+        case .song(let song):
+            FileBrowserIconTile(item: song, librarySongs: libraryStore.librarySongs, isSelecting: false, isSelected: false, isMovable: true, usesCardBackground: false)
+        case .remote(let remote):
+            if remote.kind == .songs, let file = entry.remoteFile {
+                FileBrowserIconTile(item: file, librarySongs: libraryStore.librarySongs, isSelecting: false, isSelected: false, isMovable: false, usesCardBackground: false)
+                    .prepareVisibleRemoteSong(file)
+            } else {
+                RemoteLibraryCollectionCard(entry: remote)
+            }
+        }
+    }
+    @ViewBuilder private func loadMore(_ kind: RemoteCatalogKind) -> some View {
+        if remoteLibrary.hasMore(kind) {
+            HStack { Spacer(); ProgressView(); Spacer() }
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("library_loading_more_" + kind.rawValue)
+                .task(id: remoteLibrary.revision) {
+                    await remoteLibrary.loadMore(kind)
+                }
+        }
+    }
+    private func resetSourcePresentation() {
+        isSelecting = false; selectedItemIDs.removeAll(); rebuildRows()
+    }
     private func updateRootTitleCollapsed(_ isCollapsed: Bool) {
         guard isRootTitleCollapsed != isCollapsed else { return }
-        withAnimation(.easeInOut(duration: 0.16)) {
-            isRootTitleCollapsed = isCollapsed
-        }
+        withAnimation(.easeInOut(duration: 0.16)) { isRootTitleCollapsed = isCollapsed }
     }
-
-    @ViewBuilder
-    private var libraryToolbar: some View {
-        Group {
-            if isSelecting {
-                Button("Move") {
-                    router.presentMoveItems(selectedItemIDs.sorted())
-                }
-                .disabled(selectedItemIDs.isEmpty)
-
-                Button("Done") {
-                    isSelecting = false
-                    selectedItemIDs.removeAll()
-                }
-            } else {
-                libraryOptionsMenu
-            }
-        }
+    @ViewBuilder private var libraryToolbar: some View {
+        if isSelecting {
+            Button("Move") { router.presentMoveItems(selectedItemIDs.sorted()) }.disabled(selectedItemIDs.isEmpty)
+            Button("Done") { isSelecting = false; selectedItemIDs.removeAll() }
+        } else { libraryOptionsMenu }
     }
-
     private var libraryOptionsMenu: some View {
         NativeBrowserOptionsMenu(accessibilityLabel: String(localized: "Library Options")) {
             UIMenu(children: [
                 BrowserOptionsMenu.section([
-                    BrowserOptionsMenu.action("Select", "checkmark.circle", enabled: !vm.filteredSongs.isEmpty) { isSelecting = true },
+                    UIAction(title: String(localized: "List"), image: UIImage(systemName: "list.bullet"), state: libraryGrid ? .off : .on) { _ in libraryGrid = false },
+                    UIAction(title: String(localized: "Icons"), image: UIImage(systemName: "square.grid.2x2"), state: libraryGrid ? .on : .off) { _ in libraryGrid = true }
+                ]),
+                BrowserOptionsMenu.section([
+                    BrowserOptionsMenu.action("Select", "checkmark.circle", enabled: !localSongs.isEmpty) { isSelecting = true },
+                    BrowserOptionsMenu.action("New Playlist", "text.badge.plus") { router.present(.createPlaylist) },
                     BrowserOptionsMenu.action(String(localized: "New Folder"), "folder.badge.plus") { router.present(.createFolder(parentPath: nil)) },
-                    BrowserOptionsMenu.action("Import Files", "square.and.arrow.down", enabled: !isImporting) { Task { await importFilesFromPicker() } },
+                    BrowserOptionsMenu.action("Import from Files", "square.and.arrow.down", enabled: !isImporting) { Task { await importFilesFromPicker() } },
+                    BrowserOptionsMenu.action(String(localized: "Manage Library Sources"), "externaldrive") { router.present(.externalServerSettings) },
                     BrowserOptionsMenu.action("Settings", "gearshape") { router.present(.settings) }
                 ]),
-                BrowserOptionsMenu.sorts(HomeSortBy.menuCases, selected: container.settingsStore.homeSortBy,
-                    ascending: container.settingsStore.homeSortAscending, title: { $0.title }, select: applySort)
+                librarySortMenu
             ])
         }
     }
-
-
     private func toggleSelection(for song: FileInfo) {
-        if selectedItemIDs.contains(song.id) {
-            selectedItemIDs.remove(song.id)
-        } else {
-            selectedItemIDs.insert(song.id)
+        if selectedItemIDs.contains(song.id) { selectedItemIDs.remove(song.id) }
+        else { selectedItemIDs.insert(song.id) }
+    }
+    private func applySort(_ sort: HomeSortBy) { container.settingsStore.selectSort(sort) }
+    private var librarySortMenu: UIMenu {
+        let menu = BrowserOptionsMenu.sorts(HomeSortBy.menuCases, selected: container.settingsStore.homeSortBy,
+            ascending: container.settingsStore.homeSortAscending, title: { $0.title }, select: applySort)
+        if hasServers {
+            for (choice, element) in zip(HomeSortBy.menuCases, menu.children) {
+                if let action = element as? UIAction, !LibraryDisplayOrdering.supports(choice, entries: rows(galleryKind)) {
+                    action.attributes.insert(.disabled)
+                }
+            }
         }
+        return menu
     }
-
-    private func applySort(_ sort: HomeSortBy) {
-        container.settingsStore.selectSort(sort)
-    }
-
-
 
     private func importFilesFromPicker() async {
+        guard !isImporting else { return }
         isImporting = true
         defer { isImporting = false }
         do {
@@ -3163,13 +3648,19 @@ struct LibraryScreen: View {
                 contentTypes: [.item],
                 allowsMultipleSelection: true
             )
-            let importedURLs = try await ImportDocumentsUseCase().execute(urls: urls)
-            guard !importedURLs.isEmpty else {
-                importStatusMessage = String(localized: "No files were imported.")
+            let result = try await ImportDocumentsUseCase().executeBatch(urls: urls)
+            if !result.failures.isEmpty {
+                importStatusMessage = result.failures.map { "\($0.source.lastPathComponent): \($0.message)" }.joined(separator: "\n")
                 showImportStatus = true
+            }
+            guard !result.completed.isEmpty else {
+                if result.failures.isEmpty {
+                    importStatusMessage = String(localized: "No files were imported.")
+                    showImportStatus = true
+                }
                 return
             }
-            await container.libraryStore.refresh(
+            await libraryStore.refresh(
                 scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository)
             )
         } catch SystemUIError.cancelled {
@@ -3183,63 +3674,40 @@ struct LibraryScreen: View {
 
 struct SearchScreen: View {
     @ObservedObject var vm: SearchSongsViewModel
+    @ObservedObject private var libraryStore: LibraryStore
     @EnvironmentObject private var router: AppRouter
     @EnvironmentObject private var container: AppContainer
-    @State private var enabledCategories = Set(SearchResultCategory.allCases)
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isRootTitleCollapsed = false
+
+    init(vm: SearchSongsViewModel) {
+        self.vm = vm
+        self.libraryStore = vm.libraryStore
+    }
+
+    private func refreshLibrary() {
+        Task { await libraryStore.refresh(scanUseCase: ScanLibraryUseCase(dataSource: container.mediaLibraryRepository)) }
+    }
 
     var body: some View {
         List {
             if !hasResults {
-                CompatibleContentUnavailableView(
-                    emptySearchTitle,
-                    systemImage: "magnifyingglass"
-                )
+                if !vm.isFiltering && libraryStore.hasLoadedSnapshot && libraryStore.loadState != .failed && !libraryStore.librarySongs.isEmpty {
+                    CompatibleContentUnavailableView(String(localized: vm.scope == .lyrics && vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "No Lyrics Available" : "No Results"), systemImage: vm.scope == .lyrics ? "quote.bubble" : "magnifyingglass") {
+                        Text("Try another search or clear the current filter.")
+                    }
+                } else {
+                    LibraryContentStateView(store: libraryStore, query: vm.query, isMusicLibrary: true,
+                                            isPreparingResults: vm.isFiltering, onRetry: refreshLibrary)
+                }
             } else {
-                if enabledCategories.contains(.artists), !vm.filteredArtists.isEmpty {
-                    Section("Artists") {
-                        ForEach(vm.filteredArtists) { artist in
-                            Button {
-                                router.push(.artist(name: artist.name))
-                            } label: {
-                                ArtistRow(
-                                    artist: artist,
-                                    canFetchProfileImage: container.settingsStore.appCanConnectToInternet
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(artist.name)
-                            .contextMenu {
-                                Button("About Artist", systemImage: "person") {
-                                    router.present(.artistAbout(name: artist.name))
-                                }
-                            }
-                        }
-                    }
+                if !vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let first = vm.visibleSongs.first {
+                    Button("Play Results", systemImage: "play.fill") { Task { await vm.playSong(first) } }
+                        .accessibilityIdentifier("search_play_results")
                 }
-
-                if enabledCategories.contains(.albums), !vm.filteredAlbums.isEmpty {
-                    Section("Albums") {
-                        ForEach(vm.filteredAlbums) { album in
-                            Button {
-                                router.push(.album(name: album.name))
-                            } label: {
-                                AlbumRow(album: album)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(album.name)
-                            .contextMenu {
-                                Button("About \(album.name)", systemImage: "rectangle.stack") {
-                                    router.present(.albumAbout(name: album.name))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if enabledCategories.contains(.songs), !vm.filteredSongs.isEmpty {
+                if !vm.visibleSongs.isEmpty {
                     Section("Songs") {
-                        ForEach(vm.filteredSongs) { song in
+                        ForEach(vm.visibleSongs) { song in
                             Button {
                                 Task {
                                     await vm.playSong(song)
@@ -3247,28 +3715,91 @@ struct SearchScreen: View {
                             } label: {
                                 SearchSongResultRow(
                                     song: song,
-                                    librarySongs: container.libraryStore.librarySongs,
+                                    librarySongs: libraryStore.librarySongs,
                                     lyricMatch: vm.lyricMatches[song.id],
-                                    query: vm.query
+                                    query: vm.query,
+                                    matchReason: vm.songMatchReason(song)
                                 )
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(song.displayName)
+                            .accessibilityValue(vm.lyricMatches[song.id]?.line ?? vm.songMatchReason(song) ?? "")
                             .medioNativeDrag(song)
                             .contextMenu {
                                 Button(song.medioAboutActionTitle, systemImage: "info.circle") {
                                     router.present(.fileAbout(path: song.id))
                                 }
+            if song.fileType == .music { Button("Create Radio Station", systemImage: "dot.radiowaves.left.and.right") { router.present(.radio(path: song.id)) } }
                             }
                         }
                     }
                 }
+                if !vm.visibleAlbums.isEmpty {
+                    Section("Albums") {
+                        ForEach(vm.visibleAlbums) { album in
+                            Button {
+                                router.push(.album(name: album.name))
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    AlbumRow(album: album)
+                                    if let reason = vm.albumMatchReason(album) {
+                                        Text(reason).font(.caption).foregroundStyle(.secondary).padding(.leading, 56)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(album.name)
+                            .accessibilityValue(vm.albumMatchReason(album) ?? "")
+                            .contextMenu {
+                                CollectionBookmarkButton(entry: .album(album.name))
+                                Button("About Album", systemImage: "info.circle") {
+                                    router.present(.albumAbout(name: album.name))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !vm.visibleArtists.isEmpty {
+                    Section("Artists") {
+                        ForEach(vm.visibleArtists) { artist in
+                            Button {
+                                router.push(.artist(name: artist.name))
+                            } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ArtistRow(artist: artist, canFetchProfileImage: container.settingsStore.appCanConnectToInternet)
+                                    if let reason = vm.artistMatchReason(artist) {
+                                        Text(reason).font(.caption).foregroundStyle(.secondary).padding(.leading, 56)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(artist.name)
+                            .accessibilityValue(vm.artistMatchReason(artist) ?? "")
+                            .contextMenu {
+                                CollectionBookmarkButton(entry: .artist(artist.name))
+                                Button("About Artist", systemImage: "info.circle") {
+                                    router.present(.artistAbout(name: artist.name))
+                                }
+                            }
+                        }
+                    }
+                }
+
+
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            VStack(spacing: 0) {
+                SearchScopeChips(scope: $vm.scope, scopes: [.all, .songs, .albums, .artists, .lyrics], sort: $vm.sort,
+                                 activeFilters: vm.selectedFilters, onToggleFilter: vm.toggleFilter, onClearFilters: vm.clearFilters)
+                if hasResults { LibraryRefreshStatusView(store: libraryStore, onRetry: refreshLibrary) }
             }
         }
         .compactAwareInsetGroupedListStyle()
         .rootChromeCollapseObserver { updateRootTitleCollapsed($0) }
         .compatibleRootPageTitle("Search", isCollapsed: isRootTitleCollapsed)
-        .searchable(text: $vm.query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+        .searchable(text: $vm.query, placement: dynamicTypeSize.isAccessibilitySize ? .toolbar : .navigationBarDrawer(displayMode: .automatic), prompt: dynamicTypeSize.isAccessibilitySize ? "Search" : "Search songs, albums, artists or lyrics")
         .toolbar {
             CircularTrailingToolbarItem {
                 searchOptionsMenu
@@ -3284,26 +3815,14 @@ struct SearchScreen: View {
     }
 
     private var hasResults: Bool {
-        (enabledCategories.contains(.artists) && !vm.filteredArtists.isEmpty)
-            || (enabledCategories.contains(.albums) && !vm.filteredAlbums.isEmpty)
-            || (enabledCategories.contains(.songs) && !vm.filteredSongs.isEmpty)
-    }
-
-    private var emptySearchTitle: String {
-        if enabledCategories.isEmpty { return String(localized: "No Categories Selected") }
-        return vm.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? String(localized: "Search Library") : String(localized: "No Results")
+        !vm.visibleArtists.isEmpty || !vm.visibleAlbums.isEmpty || !vm.visibleSongs.isEmpty
     }
 
     private var searchOptionsMenu: some View {
         ToolbarGlassMenu(accessibilityLabel: String(localized: "Search Options")) {
-            Section("Search Categories") {
-                ForEach(SearchResultCategory.allCases) { category in
-                    Toggle(category.title, isOn: categoryBinding(category))
-                }
-            }
-            if enabledCategories.count < SearchResultCategory.allCases.count {
-                Button("Show All Categories", systemImage: "checkmark.circle") {
-                    enabledCategories = Set(SearchResultCategory.allCases)
+            if vm.scope != .lyrics {
+                Menu("Search Filters", systemImage: "line.3.horizontal.decrease") {
+                    SearchMetadataFilterActions(selected: vm.selectedFilters, toggle: vm.toggleFilter, clear: vm.clearFilters)
                 }
             }
             Section {
@@ -3314,34 +3833,6 @@ struct SearchScreen: View {
         }
     }
 
-    private func categoryBinding(_ category: SearchResultCategory) -> Binding<Bool> {
-        Binding(
-            get: { enabledCategories.contains(category) },
-            set: { isEnabled in
-                if isEnabled {
-                    enabledCategories.insert(category)
-                } else {
-                    enabledCategories.remove(category)
-                }
-            }
-        )
-    }
-}
-
-private enum SearchResultCategory: String, CaseIterable, Identifiable {
-    case artists
-    case albums
-    case songs
-
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .artists: String(localized: "Artists")
-        case .albums: String(localized: "Albums")
-        case .songs: String(localized: "Songs")
-        }
-    }
 }
 
 private struct SearchSongResultRow: View {
@@ -3349,59 +3840,22 @@ private struct SearchSongResultRow: View {
     let librarySongs: [FileInfo]
     let lyricMatch: LyricSearchMatch?
     let query: String
+    var matchReason: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             MediaItemRow(item: song, librarySongs: librarySongs)
+            if let matchReason, lyricMatch == nil {
+                Text(matchReason).font(.caption).foregroundStyle(.secondary).padding(.leading, 56)
+            }
             if let lyricMatch, !lyricMatch.line.isEmpty {
-                HStack(alignment: .top, spacing: 8) {
-                    Text("Lyrics")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
-                    Text(highlightedLyricSnippet(lyricMatch.line, query: query))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-                .padding(.leading, 56)
-                .padding(.trailing, 8)
+                SearchLyricSnippet(match: lyricMatch).padding(.leading, 56).padding(.trailing, 8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func highlightedLyricSnippet(_ line: String, query: String) -> AttributedString {
-        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        var result = AttributedString()
-        guard !trimmedQuery.isEmpty else { return AttributedString(line) }
 
-        var searchStart = line.startIndex
-        while searchStart < line.endIndex,
-              let range = line.range(
-                of: trimmedQuery,
-                options: [.caseInsensitive, .diacriticInsensitive],
-                range: searchStart..<line.endIndex
-              ) {
-            if searchStart < range.lowerBound {
-                result += AttributedString(String(line[searchStart..<range.lowerBound]))
-            }
-
-            var highlighted = AttributedString(String(line[range]))
-            highlighted.foregroundColor = .primary
-            highlighted.backgroundColor = Color.yellow.opacity(0.35)
-            result += highlighted
-            searchStart = range.upperBound
-        }
-
-        if searchStart < line.endIndex {
-            result += AttributedString(String(line[searchStart..<line.endIndex]))
-        }
-        return result
-    }
 }
 
 struct PlaygroundScreen: View {
@@ -3448,21 +3902,25 @@ struct PlaygroundScreen: View {
 }
 
 struct MiniPlayerBar: View {
+    @AppStorage("medio.miniPlayer.showAlbumYear") private var showAlbumYear = false
     @ObservedObject var playbackStore: PlaybackStore
     let playbackService: PlaybackService
     @Environment(\.medioUsesCompactRootChrome) private var usesCompactRootChrome
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var router: AppRouter
     @State private var shakeOffset: CGFloat = 0
-
-    private var progress: CGFloat {
-        guard let duration = playbackStore.playback.durationMs, duration > 0 else { return 0 }
-        return min(max(CGFloat(playbackStore.playback.positionMs) / CGFloat(duration), 0), 1)
-    }
 
     var body: some View {
         Group {
             if usesCompactRootChrome {
                 compactPlayer
+            } else if UIDevice.current.userInterfaceIdiom == .pad {
+                if dynamicTypeSize.isAccessibilitySize { tabletAccessiblePlayer }
+                else {
+                    GeometryReader { geometry in tabletPlayer(width: geometry.size.width) }
+                        .frame(height: showAlbumYear ? 84 : 72)
+                }
             } else {
                 regularPlayer
             }
@@ -3503,30 +3961,19 @@ struct MiniPlayerBar: View {
                     Button {
                         skipNextFromButton()
                     } label: {
-                        Image(systemName: "forward.fill")
+                        Image(systemName: "forward.end.fill")
                             .font(.system(size: 21, weight: .bold))
-                            .foregroundStyle(playbackStore.canSkipToNextQueueItem ? Color.primary : Color.secondary.opacity(0.55))
+                            .foregroundStyle(canAdvance ? Color.primary : Color.secondary.opacity(0.55))
                             .frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain)
                     .disabled(playbackStore.nowPlaying == nil)
-                    .accessibilityLabel("Skip Forward")
+                    .accessibilityLabel("Next Song")
                     .padding(.trailing, 16)
                 }
-                .frame(height: 62)
+                .frame(minHeight: 62)
 
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.12))
-                        Rectangle()
-                            .fill(Color.white)
-                            .frame(width: proxy.size.width * progress)
-                    }
-                }
-                .frame(height: 1)
-                .accessibilityLabel("Playback Progress")
-                .allowsHitTesting(false)
+                MiniPlaybackProgress(clock: playbackStore.clock)
             }
         }
         .background(.regularMaterial)
@@ -3543,11 +3990,14 @@ struct MiniPlayerBar: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .multilineTextAlignment(.leading)
-                Text(playbackStore.nowPlaying?.artist ?? String(localized: "Queue ready"))
+                Text(playbackStore.nowPlaying?.isMoviePresentation == true ? "" : playbackStore.nowPlaying?.artist ?? String(localized: "Queue ready"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .multilineTextAlignment(.leading)
+                if showAlbumYear, let item = playbackStore.nowPlaying, !item.isVideo {
+                    Text([item.album, item.year].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
 
             Spacer(minLength: 6)
@@ -3561,6 +4011,7 @@ struct MiniPlayerBar: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Now Playing")
+        .accessibilityIdentifier("mini_player_compact")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
             router.push(.nowPlaying)
@@ -3581,24 +4032,28 @@ struct MiniPlayerBar: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .multilineTextAlignment(.leading)
-                        Text(playbackStore.nowPlaying?.artist ?? String(localized: "Queue ready"))
+                        Text(playbackStore.nowPlaying?.isMoviePresentation == true ? "" : playbackStore.nowPlaying?.artist ?? String(localized: "Queue ready"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .multilineTextAlignment(.leading)
+                        if showAlbumYear, let item = playbackStore.nowPlaying, !item.isVideo {
+                            Text([item.album, item.year].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
                     }
 
                     Spacer(minLength: 6)
                 }
                 .padding(.leading, 12)
                 .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     router.push(.nowPlaying)
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("Now Playing")
+                .accessibilityIdentifier("mini_player_glass")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction {
                     router.push(.nowPlaying)
@@ -3616,32 +4071,194 @@ struct MiniPlayerBar: View {
                     Image(systemName: playbackStore.playback.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .disabled(playbackStore.nowPlaying == nil)
+                .accessibilityLabel(playbackStore.playback.isPlaying ? String(localized: "Pause") : String(localized: "Play"))
                 .padding(.trailing, 12)
                 .padding(.vertical, 6)
             }
 
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.14))
-                    Capsule()
-                        .fill(Color.white)
-                        .frame(width: proxy.size.width * progress)
-                }
-            }
-            .frame(height: 2)
-            .accessibilityLabel("Playback Progress")
-            .padding(.horizontal, 12)
-            .allowsHitTesting(false)
+            MiniPlaybackProgress(clock: playbackStore.clock).padding(.horizontal, 12)
         }
-        .frame(height: 54)
+        .frame(minHeight: showAlbumYear ? 72 : 54)
         .background { shape.fill(.clear).liquidGlassCard(cornerRadius: 18) }
         .clipShape(shape)
         .contentShape(shape)
+    }
+
+    /// Measures the bar itself, so Split View, the sidebar and queue column
+    /// can remove secondary controls before they crowd the song title.
+    private func tabletPlayer(width: CGFloat) -> some View {
+        let extended = width >= 600
+        let full = width >= 720
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return ZStack(alignment: .bottomLeading) {
+            HStack(spacing: 6) {
+                tabletSummary
+                    .frame(minWidth: extended ? 200 : 0, maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 2) {
+                    if full { shuffleButton }
+                    if extended { previousButton }
+                    playPauseButton
+                    if extended { nextButton }
+                    if full { repeatButton }
+                }
+                if extended {
+                    Divider().frame(height: 28).padding(.horizontal, 4).accessibilityHidden(true)
+                    if full { lyricsButton }
+                    queueButton
+                }
+                if !full { playbackOptionsMenu(includeTransport: !extended, includeQueue: !extended) }
+            }.padding(.horizontal, 14).padding(.vertical, 10)
+            MiniPlaybackProgress(clock: playbackStore.clock).padding(.horizontal, 18)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { shape.fill(.clear).liquidGlassCard(cornerRadius: 20) }
+        .clipShape(shape)
+        .contentShape(shape)
+    }
+
+    private var tabletAccessiblePlayer: some View {
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        return VStack(spacing: 4) {
+            tabletSummary.padding(.horizontal, 16).padding(.top, 12)
+            HStack(spacing: 2) {
+                previousButton
+                playPauseButton
+                nextButton
+                Spacer(minLength: 0)
+                lyricsButton
+                queueButton
+                playbackOptionsMenu(includeTransport: false, includeQueue: false, includeLyrics: false)
+            }.padding(.horizontal, 10)
+            MiniPlaybackProgress(clock: playbackStore.clock).padding(.horizontal, 18)
+        }
+        .padding(.bottom, 4)
+        .background { shape.fill(.clear).liquidGlassCard(cornerRadius: 20) }
+        .clipShape(shape)
+    }
+
+    private var tabletSummary: some View {
+        Button { router.push(.nowPlaying) } label: {
+            HStack(spacing: 12) {
+                if let item = playbackStore.nowPlaying { SongArtworkView(path: item.id, size: 48, cornerRadius: 10) }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(playbackStore.nowPlaying?.title ?? String(localized: "Not Playing"))
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .multilineTextAlignment(.leading)
+                    if playbackStore.nowPlaying?.isMoviePresentation != true {
+                        Text(playbackStore.nowPlaying?.artist ?? String(localized: "Queue ready"))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    if showAlbumYear, let item = playbackStore.nowPlaying, !item.isVideo {
+                        Text([item.album, item.year].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(minHeight: 48).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Now Playing")
+        .accessibilityValue([playbackStore.nowPlaying?.title, playbackStore.nowPlaying?.artist].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityIdentifier("mini_player_glass")
+    }
+
+    private var playPauseButton: some View {
+        transportButton(playbackStore.playback.isPlaying ? "pause.fill" : "play.fill",
+            label: playbackStore.playback.isPlaying ? String(localized: "Pause") : String(localized: "Play"),
+            identifier: "mini_player_play_pause") {
+                Task { if playbackStore.playback.isPlaying { await playbackService.pause() } else { await playbackService.play() } }
+            }
+    }
+    private var previousButton: some View {
+        transportButton("backward.end.fill", label: String(localized: "Previous Song"), identifier: "mini_player_previous") {
+            Task { await playbackService.skipPrevious() }
+        }
+    }
+    private var nextButton: some View {
+        transportButton("forward.end.fill", label: String(localized: "Next Song"), identifier: "mini_player_next",
+            enabled: canAdvance) {
+                Task { await playbackService.skipNext() }
+            }
+    }
+    private var queueButton: some View {
+        transportButton("list.bullet", label: String(localized: "Queue"), identifier: "mini_player_queue") { router.push(.queue) }
+    }
+    private var lyricsButton: some View {
+        transportButton(playbackStore.nowPlaying?.isMoviePresentation == true ? "captions.bubble" : "quote.bubble", label: playbackStore.nowPlaying?.isMoviePresentation == true ? String(localized: "Subtitles") : String(localized: "Lyrics"), identifier: "mini_player_lyrics") { router.push(.nowPlayingLyrics) }
+    }
+    private var shuffleButton: some View {
+        transportButton("shuffle", label: String(localized: "Shuffle"), identifier: "mini_player_shuffle", selected: playbackStore.playback.shuffleEnabled) {
+            Task { await playbackService.toggleShuffle() }
+        }.accessibilityValue(playbackStore.playback.shuffleEnabled ? String(localized: "On") : String(localized: "Off"))
+    }
+    private var repeatButton: some View {
+        transportButton(repeatSymbol, label: String(localized: "Repeat"), identifier: "mini_player_repeat", selected: playbackStore.playback.repeatMode != .off) {
+            Task { await playbackService.cycleRepeatMode() }
+        }.accessibilityValue(repeatValue)
+    }
+    private var repeatSymbol: String { playbackStore.playback.repeatMode == .one ? "repeat.1" : "repeat" }
+    private var repeatValue: String {
+        switch playbackStore.playback.repeatMode {
+        case .off: String(localized: "Repeat Off")
+        case .one: String(localized: "Repeat One")
+        case .all: String(localized: "Repeat All")
+        }
+    }
+    private var canAdvance: Bool {
+        playbackStore.canSkipToNextQueueItem || playbackStore.playback.repeatMode != .off
+    }
+
+    private func playbackOptionsMenu(includeTransport: Bool, includeQueue: Bool, includeLyrics: Bool = true) -> some View {
+        Menu {
+            if includeTransport {
+                Button("Previous Song", systemImage: "backward.end.fill") { Task { await playbackService.skipPrevious() } }
+                Button("Next Song", systemImage: "forward.end.fill") { Task { await playbackService.skipNext() } }
+                    .disabled(!canAdvance)
+            }
+            Section {
+                Button { Task { await playbackService.toggleShuffle() } } label: {
+                    Label(playbackStore.playback.shuffleEnabled ? String(localized: "Shuffle On") : String(localized: "Shuffle Off"), systemImage: "shuffle")
+                }
+                Button { Task { await playbackService.cycleRepeatMode() } } label: {
+                    Label(repeatValue, systemImage: repeatSymbol)
+                }
+            }
+            if includeLyrics || includeQueue {
+                Section {
+                    if includeLyrics {
+                        Button(playbackStore.nowPlaying?.isMoviePresentation == true ? "Subtitles" : "Lyrics", systemImage: playbackStore.nowPlaying?.isMoviePresentation == true ? "captions.bubble" : "quote.bubble") { router.push(.nowPlayingLyrics) }
+                    }
+                    if includeQueue { Button("Queue", systemImage: "list.bullet") { router.push(.queue) } }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis").font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(playbackStore.nowPlaying == nil)
+        .accessibilityLabel("Now Playing Options")
+        .accessibilityIdentifier("mini_player_options")
+    }
+    private func transportButton(_ symbol: String, label: String, identifier: String, enabled: Bool = true, selected: Bool = false,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: symbol == "play.fill" || symbol == "pause.fill" ? 22 : 18, weight: .semibold))
+                .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                .frame(width: 44, height: 44)
+                .background(selected ? Color.accentColor.opacity(0.12) : Color.clear, in: Circle())
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(playbackStore.nowPlaying == nil || !enabled)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var miniPlayerSwipeGesture: some Gesture {
@@ -3659,7 +4276,7 @@ struct MiniPlayerBar: View {
 
     private func skipNextFromSwipe() {
         guard playbackStore.nowPlaying != nil else { return }
-        guard playbackStore.canSkipToNextQueueItem else {
+        guard canAdvance else {
             signalQueueBoundary(direction: -1)
             return
         }
@@ -3668,7 +4285,7 @@ struct MiniPlayerBar: View {
 
     private func skipNextFromButton() {
         guard playbackStore.nowPlaying != nil else { return }
-        guard playbackStore.canSkipToNextQueueItem else {
+        guard canAdvance else {
             signalQueueBoundary(direction: -1)
             return
         }
@@ -3677,15 +4294,12 @@ struct MiniPlayerBar: View {
 
     private func skipPreviousFromSwipe() {
         guard playbackStore.nowPlaying != nil else { return }
-        guard playbackStore.canSkipToPreviousQueueItem else {
-            signalQueueBoundary(direction: 1)
-            return
-        }
         Task { await playbackService.skipPrevious() }
     }
 
     private func signalQueueBoundary(direction: CGFloat) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        MedioHaptics.impact()
+        guard !reduceMotion else { return }
         withAnimation(.easeInOut(duration: 0.055)) {
             shakeOffset = 9 * direction
         }

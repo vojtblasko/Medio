@@ -7,8 +7,24 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		FD1300010000000000000002 /* SharingSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1300020000000000000002 /* SharingSecurity.swift */; };
-		FD1300010000000000000001 /* SharingAudioPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1300020000000000000001 /* SharingAudioPreparation.swift */; };
+        AF320000000000000000000A /* MediaAnalysisStorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3200000000000000000009; };
+        AF3200000000000000000008 /* MediaAnalysisStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3200000000000000000007; };
+        AF3200000000000000000006 /* MovieMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3200000000000000000005; };
+        AF3200000000000000000004 /* MediaAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3200000000000000000003; };
+        AF3200000000000000000002 /* MovieMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF3200000000000000000001; };
+        D1EC70000000000000000001 = {isa = PBXBuildFile; productRef = D1EC70000000000000000002; };
+        AF3100000000000000000001 = {isa = PBXBuildFile; fileRef = AF3100000000000000000002; };
+        AE2800000000000000000002 /* Stems.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2800000000000000000001; };
+        AE2800000000000000000004 /* StemsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2800000000000000000003; };
+        AE2800000000000000000005 /* VideoFixtures in UI Test Resources */ = {isa = PBXBuildFile; fileRef = FD2300000000000000000004; };
+        AE2700000000000000000002 /* RemoteArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2700000000000000000001; };
+        A81300000000000000000001 /* PlayerLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = A81300000000000000000002; };
+        A81200000000000000000001 /* VocalMix.swift in Sources */ = {isa = PBXBuildFile; fileRef = A81200000000000000000002; };
+		C011EC710000000000000001 /* CollectionLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = C011EC710000000000000002; };
+        FD2300000000000000000007 /* ThirdPartyNotices in Resources */ = {isa = PBXBuildFile; fileRef = FD2300000000000000000008; };
+		B71F20260000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B71F20260000000000000002 /* PrivacyInfo.xcprivacy */; };
+		B71F20260000000000000003 /* PRIVACY.txt in Resources */ = {isa = PBXBuildFile; fileRef = B71F20260000000000000004 /* PRIVACY.txt */; };
+		FD2300000000000000000005 /* VideoFixtures in Resources */ = {isa = PBXBuildFile; fileRef = FD2300000000000000000004; };
 		100000000000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 100000000000000000000017 /* Assets.xcassets */; };
 		1000000000000000000000E1 /* MedioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1000000000000000000000E0 /* MedioTests.swift */; };
 		1000000000000000000000F1 /* MedioUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1000000000000000000000F0 /* MedioUITests.swift */; };
@@ -60,6 +76,33 @@
 		FCF0CE712FB62B3500CBD573 /* PlayMediaUseCase.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF0CE502FB62B3500CBD573 /* PlayMediaUseCase.swift */; };
 		FCF0CE732FB62B3500CBD573 /* AudioPlaybackService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF0CE432FB62B3500CBD573 /* AudioPlaybackService.swift */; };
 		FCF0CE742FB62B3500CBD573 /* UserDefaultsFavoritesRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF0CE572FB62B3500CBD573 /* UserDefaultsFavoritesRepository.swift */; };
+		FD1300010000000000000001 /* SharingAudioPreparation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1300020000000000000001 /* SharingAudioPreparation.swift */; };
+		FD1300010000000000000002 /* SharingSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1300020000000000000002 /* SharingSecurity.swift */; };
+		FD1500010000000000000001 /* SiriMusic.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1500020000000000000001 /* SiriMusic.swift */; };
+		FD1500010000000000000002 /* MusicCategorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1500020000000000000002 /* MusicCategorization.swift */; };
+		FD1500010000000000000003 /* AudioMusicAnalysis.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1500020000000000000003 /* AudioMusicAnalysis.swift */; };
+		FD1500010000000000000004 /* MusicClassificationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1500020000000000000004 /* MusicClassificationView.swift */; };
+		FD1500010000000000000005 /* SiriMediaHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD1500020000000000000005 /* SiriMediaHandler.swift */; };
+		FD2200010000000000000001 /* MoviePlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD2200020000000000000001 /* MoviePlayback.swift */; };
+		AE2400000000000000000002 /* HomeLyricsSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000001; };
+		AE2400000000000000000004 /* HomeLyricsCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000003; };
+		AE2400000000000000000006 /* AnimatedArtworkStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000005; };
+		AE2400000000000000000008 /* AutoMix.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000007; };
+		AE240000000000000000000A /* AutoMixPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000009; };
+		AE240000000000000000000C /* PlaybackExperienceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE240000000000000000000B; };
+		AE240000000000000000000E /* HomeLyricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE240000000000000000000D; };
+		AE2400000000000000000010 /* AutoMixTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE240000000000000000000F; };
+		AE2400000000000000000012 /* PlayerPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000011; };
+		AE2400000000000000000015 /* MedioLyricsWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000014; };
+		AE2400000000000000000016 /* HomeLyricsSnapshot.swift in Sources (Widget) */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000001; };
+		AE2400000000000000000017 /* Localizable.xcstrings in Resources (Widget) */ = {isa = PBXBuildFile; fileRef = FC9A20260912000000000010; };
+		AE2400000000000000000018 /* MedioLyrics.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = AE2400000000000000000019; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		AE2500000000000000000002 /* ExternalSources.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2500000000000000000001; };
+		AE2500000000000000000004 /* ExternalSourceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2500000000000000000003; };
+		AE2500000000000000000006 /* ExternalSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2500000000000000000005; };
+		AE2600000000000000000002 /* LRCLIB.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2600000000000000000001; };
+		AE2600000000000000000004 /* LRCLIBViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2600000000000000000003; };
+		AE2600000000000000000006 /* LRCLIBTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2600000000000000000005; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -77,11 +120,31 @@
 			remoteGlobalIDString = 100000000000000000000100;
 			remoteInfo = Medio;
 		};
+		AE240000000000000000001D /* Widget Proxy */ = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000200; proxyType = 1; remoteGlobalIDString = AE240000000000000000001E; remoteInfo = MedioLyrics; };
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		AE240000000000000000001F /* Embed App Extensions */ = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (AE2400000000000000000018, ); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
-		FD1300020000000000000002 /* SharingSecurity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingSecurity.swift; sourceTree = "<group>"; };
-		FD1300020000000000000001 /* SharingAudioPreparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingAudioPreparation.swift; sourceTree = "<group>"; };
+		FD6A00000000000000000001 /* Medio.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Configurations/Medio.xcconfig; sourceTree = "<group>"; };
+        AF3200000000000000000009 /* MediaAnalysisStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaAnalysisStorageTests.swift; sourceTree = "<group>"; };
+        AF3200000000000000000007 /* MediaAnalysisStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaAnalysisStorage.swift; sourceTree = "<group>"; };
+        AF3200000000000000000005 /* MovieMetadataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieMetadataTests.swift; sourceTree = "<group>"; };
+        AF3200000000000000000003 /* MediaAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaAnalysis.swift; sourceTree = "<group>"; };
+        AF3200000000000000000001 /* MovieMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieMetadata.swift; sourceTree = "<group>"; };
+        AF3100000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieSubtitles.swift; sourceTree = "<group>"; };
+        AE2800000000000000000001 /* Stems.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stems.swift; sourceTree = "<group>"; };
+        AE2800000000000000000003 /* StemsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StemsTests.swift; sourceTree = "<group>"; };
+        AE2700000000000000000001 /* RemoteArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteArtwork.swift; sourceTree = "<group>"; };
+        A81300000000000000000002 /* PlayerLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerLayout.swift; sourceTree = "<group>"; };
+        A81200000000000000000002 /* VocalMix.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VocalMix.swift; sourceTree = "<group>"; };
+		C011EC710000000000000002 /* CollectionLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionLibrary.swift; sourceTree = "<group>"; };
+        FD2300000000000000000008 /* ThirdPartyNotices */ = {isa = PBXFileReference; lastKnownFileType = text; path = Resources/ThirdPartyNotices.txt; sourceTree = SOURCE_ROOT; };
+		B71F20260000000000000002 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		B71F20260000000000000004 /* PRIVACY.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = PRIVACY.txt; sourceTree = SOURCE_ROOT; };
+		FD2300000000000000000004 /* VideoFixtures */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Tests/VideoFixtures; sourceTree = SOURCE_ROOT; };
 		100000000000000000000010 /* Medio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Medio.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		100000000000000000000016 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		100000000000000000000017 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -137,6 +200,33 @@
 		FCF0CE572FB62B3500CBD573 /* UserDefaultsFavoritesRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserDefaultsFavoritesRepository.swift; sourceTree = "<group>"; };
 		FCF0CE582FB62B3500CBD573 /* UserDefaultsPreferencesRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserDefaultsPreferencesRepository.swift; sourceTree = "<group>"; };
 		FCF0CE592FB62B3500CBD573 /* ViewModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewModels.swift; sourceTree = "<group>"; };
+		FD1300020000000000000001 /* SharingAudioPreparation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingAudioPreparation.swift; sourceTree = "<group>"; };
+		FD1300020000000000000002 /* SharingSecurity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharingSecurity.swift; sourceTree = "<group>"; };
+		FD1500020000000000000001 /* SiriMusic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriMusic.swift; sourceTree = "<group>"; };
+		FD1500020000000000000002 /* MusicCategorization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicCategorization.swift; sourceTree = "<group>"; };
+		FD1500020000000000000003 /* AudioMusicAnalysis.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioMusicAnalysis.swift; sourceTree = "<group>"; };
+		FD1500020000000000000004 /* MusicClassificationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicClassificationView.swift; sourceTree = "<group>"; };
+		FD1500020000000000000005 /* SiriMediaHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiriMediaHandler.swift; sourceTree = "<group>"; };
+		FD2200020000000000000001 /* MoviePlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoviePlayback.swift; sourceTree = "<group>"; };
+		AE2400000000000000000001 /* HomeLyricsSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeLyrics/HomeLyricsSnapshot.swift; sourceTree = "<group>"; };
+		AE2400000000000000000003 /* HomeLyricsCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeLyrics/HomeLyricsCoordinator.swift; sourceTree = "<group>"; };
+		AE2400000000000000000005 /* AnimatedArtworkStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimatedArtworkStore.swift; sourceTree = "<group>"; };
+		AE2400000000000000000007 /* AutoMix.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoMix.swift; sourceTree = "<group>"; };
+		AE2400000000000000000009 /* AutoMixPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoMixPanel.swift; sourceTree = "<group>"; };
+		AE240000000000000000000B /* PlaybackExperienceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaybackExperienceViews.swift; sourceTree = "<group>"; };
+		AE240000000000000000000D /* HomeLyricsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeLyricsTests.swift; sourceTree = "<group>"; };
+		AE240000000000000000000F /* AutoMixTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoMixTests.swift; sourceTree = "<group>"; };
+		AE2400000000000000000011 /* PlayerPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerPresentationTests.swift; sourceTree = "<group>"; };
+		AE2400000000000000000014 /* MedioLyricsWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MedioLyricsWidget.swift; sourceTree = "<group>"; };
+		AE2400000000000000000019 /* MedioLyrics.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MedioLyrics.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		AE240000000000000000001A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		AE240000000000000000001B /* MedioLyrics.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MedioLyrics.entitlements; sourceTree = "<group>"; };
+		AE2500000000000000000001 /* ExternalSources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalSources.swift; sourceTree = "<group>"; };
+		AE2500000000000000000003 /* ExternalSourceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalSourceViews.swift; sourceTree = "<group>"; };
+		AE2500000000000000000005 /* ExternalSourceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalSourceTests.swift; sourceTree = "<group>"; };
+		AE2600000000000000000001 /* LRCLIB.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LRCLIB.swift; sourceTree = "<group>"; };
+		AE2600000000000000000003 /* LRCLIBViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LRCLIBViews.swift; sourceTree = "<group>"; };
+		AE2600000000000000000005 /* LRCLIBTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LRCLIBTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -144,6 +234,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                D1EC70000000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -161,6 +252,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AE2400000000000000000020 /* Widget Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -168,8 +260,10 @@
 			isa = PBXGroup;
 			children = (
 				100000000000000000000021 /* Sources */,
+				AE240000000000000000001C /* Widgets */,
 				100000000000000000000022 /* Resources */,
 				100000000000000000000060 /* Tests */,
+				FD6A00000000000000000001 /* Medio.xcconfig */,
 				100000000000000000000030 /* Products */,
 			);
 			sourceTree = SOURCE_ROOT;
@@ -177,6 +271,19 @@
 		100000000000000000000021 /* Sources */ = {
 			isa = PBXGroup;
 			children = (
+                AE2800000000000000000001 /* Stems.swift */,
+				AE2600000000000000000001 /* LRCLIB.swift */,
+				AE2600000000000000000003 /* LRCLIBViews.swift */,
+				AE2500000000000000000001 /* ExternalSources.swift */,
+				AE2500000000000000000003 /* ExternalSourceViews.swift */,
+                AE2700000000000000000001 /* RemoteArtwork.swift */,
+				AE2400000000000000000001 /* HomeLyricsSnapshot.swift */,
+				AE2400000000000000000003 /* HomeLyricsCoordinator.swift */,
+				AE2400000000000000000005 /* AnimatedArtworkStore.swift */,
+				AE2400000000000000000007 /* AutoMix.swift */,
+				AE2400000000000000000009 /* AutoMixPanel.swift */,
+				AE240000000000000000000B /* PlaybackExperienceViews.swift */,
+
 				FC9A20260912000000000001 /* SharingReceiverPage.swift */,
 				FC9A20260912000000000000 /* LocalAudioSharing.swift */,
 				FD1300020000000000000002 /* SharingSecurity.swift */,
@@ -188,6 +295,9 @@
 				FC5A11062FD7000000000016 /* RootPageChrome.swift */,
 				FCF0CE3F2FB62B3500CBD573 /* AppContainer.swift */,
 				FCB100012FB7000000000001 /* AppScreens.swift */,
+                C011EC710000000000000002 /* CollectionLibrary.swift */,
+                A81200000000000000000002 /* VocalMix.swift */,
+                A81300000000000000000002 /* PlayerLayout.swift */,
 				FCB100032FB7000000000003 /* AppPanels.swift */,
 				FCF0CE402FB62B3500CBD573 /* AppRouter.swift */,
 				FCF0CE412FB62B3500CBD573 /* AppRoutes.swift */,
@@ -202,6 +312,16 @@
 				FCB100092FB7000000000009 /* LyricsOrganizationService.swift */,
 				FCF0CE4B2FB62B3500CBD573 /* MediaLibraryRepository.swift */,
 				FCF0CE4C2FB62B3500CBD573 /* MedioApp.swift */,
+				FD1500020000000000000001 /* SiriMusic.swift */,
+				FD1500020000000000000005 /* SiriMediaHandler.swift */,
+				FD1500020000000000000004 /* MusicClassificationView.swift */,
+				FD1500020000000000000003 /* AudioMusicAnalysis.swift */,
+				FD1500020000000000000002 /* MusicCategorization.swift */,
+				FD2200020000000000000001 /* MoviePlayback.swift */,
+                AF3100000000000000000002,
+                AF3200000000000000000007 /* MediaAnalysisStorage.swift */,
+                AF3200000000000000000003,
+                AF3200000000000000000001,
 				FCB1000D2FE000000000000D /* NavigationCompatibility.swift */,
 				FCB1000F2FE000000000000F /* MissingLyricsService.swift */,
 				FCF0CE4D2FB62B3500CBD573 /* Notifications.swift */,
@@ -234,6 +354,8 @@
 				FC9A20260912000000000011 /* InfoPlist.xcstrings */,
 				FC9A20260912000000000010 /* Localizable.xcstrings */,
 				100000000000000000000016 /* Info.plist */,
+				B71F20260000000000000002 /* PrivacyInfo.xcprivacy */,
+				B71F20260000000000000004 /* PRIVACY.txt */,
 				100000000000000000000017 /* Assets.xcassets */,
 				FC68182B2FA26813004A829E /* AppIcon.icon */,
 			);
@@ -243,6 +365,7 @@
 		100000000000000000000030 /* Products */ = {
 			isa = PBXGroup;
 			children = (
+				AE2400000000000000000019 /* MedioLyrics.appex */,
 				100000000000000000000010 /* Medio.app */,
 				1000000000000000000000C0 /* MedioTests.xctest */,
 				1000000000000000000000C1 /* MedioUITests.xctest */,
@@ -262,6 +385,15 @@
 		100000000000000000000061 /* MedioTests */ = {
 			isa = PBXGroup;
 			children = (
+                AE2800000000000000000003 /* StemsTests.swift */,
+				AE2600000000000000000005 /* LRCLIBTests.swift */,
+                AF3200000000000000000005 /* MovieMetadataTests.swift */,
+                AF3200000000000000000009 /* MediaAnalysisStorageTests.swift */,
+				AE2500000000000000000005 /* ExternalSourceTests.swift */,
+				AE240000000000000000000D /* HomeLyricsTests.swift */,
+				AE240000000000000000000F /* AutoMixTests.swift */,
+				AE2400000000000000000011 /* PlayerPresentationTests.swift */,
+
 				1000000000000000000000E0 /* MedioTests.swift */,
 			);
 			path = MedioTests;
@@ -275,6 +407,7 @@
 			path = MedioUITests;
 			sourceTree = "<group>";
 		};
+		AE240000000000000000001C /* Widgets */ = {isa = PBXGroup; children = (AE2400000000000000000014, AE240000000000000000001A, AE240000000000000000001B, ); path = Widgets; sourceTree = SOURCE_ROOT; };
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -290,6 +423,7 @@
 			);
 			dependencies = (
 			);
+			packageProductDependencies = (D1EC70000000000000000002,);
 			name = Medio;
 			productName = Medio;
 			productReference = 100000000000000000000010 /* Medio.app */;
@@ -301,6 +435,7 @@
 			buildPhases = (
 				100000000000000000000302 /* Sources */,
 				100000000000000000000301 /* Frameworks */,
+                FD2300000000000000000006 /* Test Resources */,
 			);
 			buildRules = (
 			);
@@ -316,6 +451,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 100000000000000000000410 /* Build configuration list for PBXNativeTarget "MedioUITests" */;
 			buildPhases = (
+                AE2800000000000000000006 /* UI Test Resources */,
 				100000000000000000000402 /* Sources */,
 				100000000000000000000401 /* Frameworks */,
 			);
@@ -328,6 +464,17 @@
 			productName = MedioUITests;
 			productReference = 1000000000000000000000C1 /* MedioUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		AE240000000000000000001E /* MedioLyrics */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AE2400000000000000000021;
+			buildPhases = (AE2400000000000000000022, AE2400000000000000000023, AE2400000000000000000020, );
+			buildRules = ();
+			dependencies = ();
+			name = MedioLyrics;
+			productName = MedioLyrics;
+			productReference = AE2400000000000000000019;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -361,9 +508,11 @@
 			);
 			mainGroup = 100000000000000000000020;
 			productRefGroup = 100000000000000000000030 /* Products */;
+			packageReferences = (D1EC70000000000000000003,);
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
+				AE240000000000000000001E /* MedioLyrics */,
 				100000000000000000000100 /* Medio */,
 				100000000000000000000300 /* MedioTests */,
 				100000000000000000000400 /* MedioUITests */,
@@ -371,11 +520,23 @@
 		};
 /* End PBXProject section */
 
+/* Begin XCLocalSwiftPackageReference section */
+        D1EC70000000000000000003 = {isa = XCLocalSwiftPackageReference; relativePath = Vendor/VLCKit; };
+/* End XCLocalSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+        D1EC70000000000000000002 = {isa = XCSwiftPackageProductDependency; package = D1EC70000000000000000003; productName = VLCKit; };
+/* End XCSwiftPackageProductDependency section */
 /* Begin PBXResourcesBuildPhase section */
+        AE2800000000000000000006 /* UI Test Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AE2800000000000000000005, ); runOnlyForDeploymentPostprocessing = 0; };
+        FD2300000000000000000006 /* Test Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (FD2300000000000000000005); runOnlyForDeploymentPostprocessing = 0; };
+
 		100000000000000000000103 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                FD2300000000000000000007 /* ThirdPartyNotices in Resources */,
+				B71F20260000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
+				B71F20260000000000000003 /* PRIVACY.txt in Resources */,
 				FC9B20260912000000000011 /* InfoPlist.xcstrings in Resources */,
 				FC9B20260912000000000010 /* Localizable.xcstrings in Resources */,
 				100000000000000000000007 /* Assets.xcassets in Resources */,
@@ -383,6 +544,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AE2400000000000000000023 /* Widget Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (AE2400000000000000000017, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -390,6 +552,19 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                AE2800000000000000000002 /* Stems.swift in Sources */,
+				AE2600000000000000000002 /* LRCLIB.swift in Sources */,
+				AE2600000000000000000004 /* LRCLIBViews.swift in Sources */,
+				AE2500000000000000000002 /* ExternalSources.swift in Sources */,
+				AE2500000000000000000004 /* ExternalSourceViews.swift in Sources */,
+                AE2700000000000000000002 /* RemoteArtwork.swift in Sources */,
+				AE2400000000000000000002 /* HomeLyricsSnapshot.swift in Sources */,
+				AE2400000000000000000004 /* HomeLyricsCoordinator.swift in Sources */,
+				AE2400000000000000000006 /* AnimatedArtworkStore.swift in Sources */,
+				AE2400000000000000000008 /* AutoMix.swift in Sources */,
+				AE240000000000000000000A /* AutoMixPanel.swift in Sources */,
+				AE240000000000000000000C /* PlaybackExperienceViews.swift in Sources */,
+
 				FC9B20260912000000000001 /* SharingReceiverPage.swift in Sources */,
 				FC9B20260912000000000000 /* LocalAudioSharing.swift in Sources */,
 				FD1300010000000000000002 /* SharingSecurity.swift in Sources */,
@@ -415,6 +590,9 @@
 				FCF0CE632FB62B3500CBD573 /* Stores.swift in Sources */,
 				FCF0CE642FB62B3500CBD573 /* RootView.swift in Sources */,
 				FCB100022FB7000000000002 /* AppScreens.swift in Sources */,
+                C011EC710000000000000001 /* CollectionLibrary.swift in Sources */,
+                A81200000000000000000001 /* VocalMix.swift in Sources */,
+                A81300000000000000000001 /* PlayerLayout.swift in Sources */,
 				FCB100042FB7000000000004 /* AppPanels.swift in Sources */,
 				FCB100062FB7000000000006 /* NowPlayingPanel.swift in Sources */,
 				FCB100082FB7000000000008 /* SettingsPanel.swift in Sources */,
@@ -433,6 +611,16 @@
 				FCF0CE6E2FB62B3500CBD573 /* ScanLibraryUseCase.swift in Sources */,
 				FCF0CE6F2FB62B3500CBD573 /* AppRoutes.swift in Sources */,
 				FCF0CE702FB62B3500CBD573 /* MedioApp.swift in Sources */,
+				FD1500010000000000000001 /* SiriMusic.swift in Sources */,
+				FD1500010000000000000005 /* SiriMediaHandler.swift in Sources */,
+				FD1500010000000000000004 /* MusicClassificationView.swift in Sources */,
+				FD1500010000000000000003 /* AudioMusicAnalysis.swift in Sources */,
+				FD1500010000000000000002 /* MusicCategorization.swift in Sources */,
+				FD2200010000000000000001 /* MoviePlayback.swift in Sources */,
+                AF3100000000000000000001,
+                AF3200000000000000000008 /* MediaAnalysisStorage.swift in Sources */,
+                AF3200000000000000000004,
+                AF3200000000000000000002,
 				FCD3254C2FB69BEF00E9D0A8 /* LyricsFileAssociationRepository.swift in Sources */,
 				FCF0CE712FB62B3500CBD573 /* PlayMediaUseCase.swift in Sources */,
 				FCF0CE732FB62B3500CBD573 /* AudioPlaybackService.swift in Sources */,
@@ -444,6 +632,15 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                AE2800000000000000000004 /* StemsTests.swift in Sources */,
+				AE2600000000000000000006 /* LRCLIBTests.swift in Sources */,
+                AF3200000000000000000006 /* MovieMetadataTests.swift in Sources */,
+                AF320000000000000000000A /* MediaAnalysisStorageTests.swift in Sources */,
+				AE2500000000000000000006 /* ExternalSourceTests.swift in Sources */,
+				AE240000000000000000000E /* HomeLyricsTests.swift in Sources */,
+				AE2400000000000000000010 /* AutoMixTests.swift in Sources */,
+				AE2400000000000000000012 /* PlayerPresentationTests.swift in Sources */,
+
 				1000000000000000000000E1 /* MedioTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -456,6 +653,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AE2400000000000000000022 /* Widget Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (AE2400000000000000000015, AE2400000000000000000016, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -469,6 +667,7 @@
 			target = 100000000000000000000100 /* Medio */;
 			targetProxy = 1000000000000000000000D1 /* PBXContainerItemProxy */;
 		};
+		AE2400000000000000000024 /* Widget Dependency */ = {isa = PBXTargetDependency; target = AE240000000000000000001E; targetProxy = AE240000000000000000001D; };
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -477,9 +676,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Resources/Medio.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = R2H6FN8NZ5;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_TESTABILITY = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -492,7 +691,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -501,7 +700,7 @@
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -510,9 +709,9 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = Resources/Medio.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = R2H6FN8NZ5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Resources/Info.plist;
@@ -524,27 +723,32 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "";
-				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+                SWIFT_COMPILATION_MODE = wholemodule;
+                DEAD_CODE_STRIPPING = YES;
+                COPY_PHASE_STRIP = YES;
+                STRIP_INSTALLED_PRODUCT = YES;
+                STRIP_STYLE = "non-global";
+                ENABLE_DEBUG_DYLIB = NO;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
 		100000000000000000000220 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = FD6A00000000000000000001 /* Medio.xcconfig */;
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.5;
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
 				VERSIONING_SYSTEM = "apple-generic";
@@ -553,12 +757,11 @@
 		};
 		100000000000000000000221 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = FD6A00000000000000000001 /* Medio.xcconfig */;
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = "";
 				IPHONEOS_DEPLOYMENT_TARGET = 15.5;
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko;
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
 				VERSIONING_SYSTEM = "apple-generic";
@@ -577,7 +780,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID).tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -599,7 +802,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID).tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -615,7 +818,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.5;
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID).uitests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -631,7 +834,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.5;
-				PRODUCT_BUNDLE_IDENTIFIER = com.medio.vojtblasko.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID).uitests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphonesimulator iphoneos";
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -641,6 +844,50 @@
 			};
 			name = Release;
 		};
+		AE2400000000000000000025 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+			APPLICATION_EXTENSION_API_ONLY = YES;
+			CLANG_ENABLE_MODULES = YES;
+			CODE_SIGN_ENTITLEMENTS = Widgets/MedioLyrics.entitlements;
+			CODE_SIGN_STYLE = Automatic;
+			CURRENT_PROJECT_VERSION = 1;
+			GENERATE_INFOPLIST_FILE = NO;
+			INFOPLIST_FILE = Widgets/Info.plist;
+			IPHONEOS_DEPLOYMENT_TARGET = 16.2;
+			LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
+			MARKETING_VERSION = 1.0;
+			PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID).lyrics";
+			PRODUCT_NAME = "$(TARGET_NAME)";
+			SKIP_INSTALL = YES;
+			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			SUPPORTS_MACCATALYST = NO;
+			SWIFT_EMIT_LOC_STRINGS = YES;
+			SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			SWIFT_STRICT_CONCURRENCY = complete;
+			SWIFT_VERSION = 6.0;
+			TARGETED_DEVICE_FAMILY = "1,2";
+		}; name = Debug; };
+		AE2400000000000000000026 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
+			APPLICATION_EXTENSION_API_ONLY = YES;
+			CLANG_ENABLE_MODULES = YES;
+			CODE_SIGN_ENTITLEMENTS = Widgets/MedioLyrics.entitlements;
+			CODE_SIGN_STYLE = Automatic;
+			CURRENT_PROJECT_VERSION = 1;
+			GENERATE_INFOPLIST_FILE = NO;
+			INFOPLIST_FILE = Widgets/Info.plist;
+			IPHONEOS_DEPLOYMENT_TARGET = 16.2;
+			LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
+			MARKETING_VERSION = 1.0;
+			PRODUCT_BUNDLE_IDENTIFIER = "$(MEDIO_BUNDLE_ID).lyrics";
+			PRODUCT_NAME = "$(TARGET_NAME)";
+			SKIP_INSTALL = YES;
+			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+			SUPPORTS_MACCATALYST = NO;
+			SWIFT_EMIT_LOC_STRINGS = YES;
+			SWIFT_OPTIMIZATION_LEVEL = "-O";
+			SWIFT_STRICT_CONCURRENCY = complete;
+			SWIFT_VERSION = 6.0;
+			TARGETED_DEVICE_FAMILY = "1,2";
+		}; name = Release; };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -680,6 +927,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		AE2400000000000000000021 /* Widget configurations */ = {isa = XCConfigurationList; buildConfigurations = (AE2400000000000000000025, AE2400000000000000000026, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
 	};
 	rootObject = 100000000000000000000200 /* Project object */;

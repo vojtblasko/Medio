@@ -16,7 +16,7 @@ enum SharingReceiverPage {
         [hidden]{display:none!important}
         </style><body><h1>Medio</h1><p id="intro"></p>
         <form id="join"><label for="code" id="codeLabel"></label><input id="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required><button id="connect"></button></form>
-        <section id="player" hidden><h2 id="title"></h2><p id="artist"></p><button id="listen"></button><audio id="audio" controls playsinline preload="none"></audio><button id="disconnect"></button></section>
+        <section id="player" hidden><h2 id="title"></h2><p id="artist"></p><button id="listen"></button><p id="liveState" role="status"></p><button id="disconnect"></button></section>
         <p id="status" role="status" aria-live="polite"></p><small id="note"></small>
         <script>
         'use strict';
@@ -31,76 +31,102 @@ enum SharingReceiverPage {
         translations.sk={intro:'Počúvajte spolu cez Wi-Fi.',code:'Prístupový kód',connect:'Pripojiť',listen:'Počúvať',disconnect:'Odpojiť',wrong:'Nesprávny kód. Skúste to znova.',busy:'Príliš veľa pokusov. Počkajte minútu.',ended:'Zdieľanie sa skončilo alebo hostiteľ nie je dostupný.',ready:'Začnite klepnutím na Počúvať.',wait:'Čaká sa na skladbu…',blocked:'Pokračujte klepnutím na Počúvať.',unsupported:'Tento formát zvuku sa v prehliadači nedá prehrať.',note:'Pripojte slúchadlá alebo reproduktor k tomuto zariadeniu. Nechajte stránku otvorenú. Prehrávanie sleduje Medio s určitým oneskorením. Zdieľajte iba zvuk, na ktorý máte oprávnenie.'};
         const lang=(navigator.languages||[navigator.language]).flatMap(x=>[x.toLowerCase(),x.split('-')[0].toLowerCase()]).find(x=>translations[x])||'en', t=translations[lang];
         document.documentElement.lang=lang;
-        const el=id=>document.getElementById(id), audio=el('audio');
-        for(const [id,key] of Object.entries({intro:'intro',codeLabel:'code',connect:'connect',listen:'listen',disconnect:'disconnect',note:'note'}))el(id).textContent=t[key];
-        let token='', currentTrack='', latest=null, following=false, generation=0, failures=0, playAttempt=0;
+        const el=id=>document.getElementById(id);
+        const language=lang;
+        const liveWords={en:['Live audio','Live','Paused in Medio'],cs:['Živý zvuk','Živě','Pozastaveno v Medio'],de:['Live-Audio','Live','In Medio pausiert'],fr:['Audio en direct','En direct','En pause dans Medio'],'fr-ca':['Audio en direct','En direct','En pause dans Medio'],bg:['Аудио на живо','На живо','На пауза в Medio'],sk:['Živý zvuk','Naživo','Pozastavené v Medio']};
+        const words=liveWords[language]||liveWords[language.split('-')[0]]||liveWords.en;
+        el('intro').textContent=words[0];el('codeLabel').textContent=t.code;el('connect').textContent=t.connect;el('listen').textContent=t.listen;el('disconnect').textContent=t.disconnect;el('note').textContent=t.note;
+        let token='',generation=0,latest=null,following=false,context=null,streamEpoch=-1,lastReceived=0,nextStart=null,pumping=false,chunkGeneration=0;
+        let sources=new Set(),lastVersion=-1,audioAnchor=null;
+        const message=text=>el('status').textContent=text;
         function requestSignal(ms){const controller=new AbortController();setTimeout(()=>controller.abort(),ms);return controller.signal;}
-        const message=text=>{el('status').textContent=text;};
-        function pauseAudio(){playAttempt++;audio.pause();}
-        function stop(){generation++;token='';currentTrack='';latest=null;following=false;pauseAudio();audio.removeAttribute('src');audio.load();el('player').hidden=true;el('join').hidden=false;}
+        function flush(){chunkGeneration++;for(const node of sources){try{node.stop();}catch{}node.disconnect();}sources.clear();nextStart=null;audioAnchor=null;}
+        function stop(){generation++;flush();token='';latest=null;following=false;streamEpoch=-1;lastVersion=-1;el('player').hidden=true;el('join').hidden=false;if(context)context.suspend().catch(()=>{});}
         el('disconnect').onclick=()=>{stop();message('');};
         el('join').onsubmit=async event=>{
           event.preventDefault();el('connect').disabled=true;
           try{
             const response=await fetch('/join',{method:'POST',headers:{'Content-Type':'text/plain'},body:el('code').value,cache:'no-store',signal:requestSignal(8000)});
             if(!response.ok){message(response.status===429?t.busy:t.wrong);return;}
-            token=(await response.json()).token;el('code').value='';el('join').hidden=true;el('player').hidden=false;failures=0;message(t.ready);poll(++generation);
+            token=(await response.json()).token;el('code').value='';el('join').hidden=true;el('player').hidden=false;el('listen').hidden=false;message(t.ready);poll(++generation);
           }catch{message(t.ended);}finally{el('connect').disabled=false;}
         };
-        function align(state,force=false){
-          if(!Number.isFinite(state.position))return;
-          const elapsed=state.playing&&state.receivedAt?(performance.now()-state.receivedAt)/1000:0;
-          const target=Math.max(0,state.position+elapsed), drift=target-audio.currentTime;
-          // Correct small clock differences gradually instead of repeatedly flushing the buffer.
-          if(force||Math.abs(drift)>3){try{audio.currentTime=target;}catch{}audio.playbackRate=1;}
-          else audio.playbackRate=state.playing&&Math.abs(drift)>.15?Math.max(.97,Math.min(1.03,1+drift*.03)):1;
-        }
-        async function play(){
-          const attempt=++playAttempt,run=generation,track=currentTrack;
-          const stale=()=>attempt!==playAttempt||run!==generation||track!==currentTrack;
-          try{await audio.play();if(stale())return;el('listen').hidden=true;message('');}
-          catch{if(stale())return;message(t.blocked);el('listen').hidden=false;}
-        }
-        el('listen').onclick=()=>{
-          if(!latest?.track){message(t.wait);return;}
-          following=true;align(latest,true);el('listen').hidden=true;
-          // play() is called directly inside the tap event, as required by Safari.
-          play();
+        el('listen').onclick=async()=>{
+          const run=generation;
+          try{
+            // Safari requires creation/resume directly from a user gesture.
+            if(!context)context=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'});
+            await context.resume();
+            if(run!==generation||!token)return;
+            following=true;el('listen').hidden=true;message('');pump();
+          }catch{message(t.blocked);el('listen').hidden=false;}
         };
-        audio.addEventListener('loadedmetadata',()=>{if(latest)align(latest,true);});
-        audio.addEventListener('error',()=>{if(token&&currentTrack){message(t.unsupported);el('listen').hidden=false;}});
+        function hostPosition(){return latest.position+(latest.playing?(performance.now()-latest.receivedAt)/1000:0);}
+        function audioTimeFor(position){
+          const wall=performance.now()+(position-hostPosition())*1000;
+          const stamp=context.getOutputTimestamp?.();
+          if(stamp&&stamp.contextTime>0&&stamp.performanceTime>0)return stamp.contextTime+(wall-stamp.performanceTime)/1000;
+          return context.currentTime+(position-hostPosition())-(context.outputLatency||0)-(context.baseLatency||0);
+        }
+        async function pump(){
+          if(pumping||!following||!latest?.playing||!latest.track||!context||context.state!=='running'||performance.now()-lastReceived>650)return;
+          pumping=true;
+          const run=generation,revision=chunkGeneration,epoch=streamEpoch,track=latest.track;
+          try{
+            const position=hostPosition();
+            if(nextStart===null||nextStart<position-0.5)nextStart=Math.floor(position*2)/2;
+            const start=nextStart;
+            if(start>position+0.65)return;
+            nextStart+=0.5;
+            const response=await fetch('/live/'+encodeURIComponent(track)+'?at='+start+'&epoch='+epoch,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:requestSignal(1200)});
+            if(!response.ok){if(run===generation&&revision===chunkGeneration)nextStart=null;return;}
+            const buffer=await context.decodeAudioData(await response.arrayBuffer());
+            if(run!==generation||revision!==chunkGeneration||!latest?.playing||performance.now()-lastReceived>650)return;
+            const measured=audioTimeFor(start);
+            if(!audioAnchor)audioAnchor={position:start,time:measured};
+            const desired=audioAnchor.time+start-audioAnchor.position;
+            // Keep adjacent buffers sample-contiguous; only reset for material drift.
+            if(Math.abs(measured-desired)>0.12){flush();return;}
+            const when=Math.max(context.currentTime+0.015,desired),offset=Math.max(0,when-desired);
+            if(offset>=buffer.duration)return; // Drop stale audio instead of accumulating latency.
+            const node=context.createBufferSource();node.buffer=buffer;node.connect(context.destination);sources.add(node);
+            node.onended=()=>{sources.delete(node);node.disconnect();};node.start(when,offset);
+          }catch{if(run===generation&&revision===chunkGeneration)nextStart=null;}
+          finally{pumping=false;}
+        }
         async function poll(run){
           if(!token||run!==generation)return;
           try{
             const requestedAt=performance.now();
-            const response=await fetch('/state',{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:requestSignal(5000)});
+            const response=await fetch('/state?after='+lastVersion,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:requestSignal(1000)});
             if(!response.ok)throw new Error('session');
             const state=await response.json();if(run!==generation)return;
-            state.receivedAt=performance.now();
-            if(state.playing)state.position+=Math.min(1,(state.receivedAt-requestedAt)/2000);
-            failures=0;latest=state;el('title').textContent=state.title||t.wait;el('artist').textContent=state.artist;
-            if(state.track!==currentTrack){
-              pauseAudio();currentTrack=state.track||'';
-              if(currentTrack){audio.src='/audio/'+encodeURIComponent(currentTrack)+'?token='+encodeURIComponent(token);audio.load();}
-              else{audio.removeAttribute('src');audio.load();}
-              el('listen').hidden=following;
-            }
-            if(!state.track){message(state.message||t.wait);}
-            else if(following){align(state);if(state.playing){if(audio.paused&&!audio.ended)play();else if(audio.ended){align(state);play();}}else{pauseAudio();audio.playbackRate=1;el('listen').hidden=true;message('');}}
-            else message(t.ready);
+            const receivedAt=performance.now();
+            // Subtract the server's long-poll hold time before estimating one-way delay.
+            const transit=Math.max(0,(receivedAt-requestedAt)/1000-(state.heldSeconds||0))/2;
+            if(state.playing)state.position+=Math.min(0.25,transit);
+            const discontinuity=latest&&state.playing&&Math.abs(hostPosition()-state.position)>0.15;
+            if(state.epoch!==streamEpoch||!state.playing||discontinuity)flush();
+            state.receivedAt=receivedAt;latest=state;streamEpoch=state.epoch;lastVersion=state.version;lastReceived=receivedAt;
+            el('title').textContent=state.title||t.wait;el('artist').textContent=state.artist;
+            el('liveState').textContent=state.playing?words[1]:words[2];
+            if(!state.track)message(state.message||t.wait);else message(following?'':t.ready);
+            pump();
           }catch{
             if(run!==generation)return;
-            // Do not leave the receiver playing a buffered file after the host disappears.
-            pauseAudio();if(++failures>=3){stop();message(t.ended);return;}message(t.ended);
+            stop();message(t.ended);return;
           }
-          if(run===generation)setTimeout(()=>poll(run),750);
+          if(run===generation)setTimeout(()=>poll(run),0);
         }
+        setInterval(()=>{
+          if(following&&performance.now()-lastReceived>650)flush();
+          if(context&&context.state!=='running'&&following){flush();following=false;el('listen').hidden=false;message(t.blocked);}
+          pump();
+        },50);
+        document.addEventListener('visibilitychange',()=>{if(document.hidden)flush();});
+        window.addEventListener('pagehide',stop);
         const scannedCode=new URLSearchParams(location.hash.slice(1)).get('code');
-        if(scannedCode&&/^[0-9]{6}$/.test(scannedCode)){
-          el('code').value=scannedCode;history.replaceState(null,'',location.pathname);
-          // A submit-button click also works before Safari 16's requestSubmit API.
-          el('connect').click();
-        }
+        if(scannedCode&&/^[0-9]{6}$/.test(scannedCode)){el('code').value=scannedCode;history.replaceState(null,'',location.pathname);el('connect').click();}
         </script></body></html>
         """
     }

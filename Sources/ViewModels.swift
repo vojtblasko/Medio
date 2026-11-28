@@ -68,6 +68,8 @@ final class UserDefaultsVisualMetadataOverridesRepository: VisualMetadataOverrid
         cacheLock.lock()
         var all = loadAllLocked()
         let storageKey = PersistedMediaPath.encode(path)
+        let previous = PersistedMediaPath.lookupKeys(for: path).compactMap { all[$0] }.first
+        if previous == override || (previous == nil && override.isEmpty) { cacheLock.unlock(); return }
         for legacyKey in PersistedMediaPath.lookupKeys(for: path) where legacyKey != storageKey {
             all.removeValue(forKey: legacyKey)
         }
@@ -81,7 +83,7 @@ final class UserDefaultsVisualMetadataOverridesRepository: VisualMetadataOverrid
             defaults.set(data, forKey: key)
             cachedOverrides = all
         } catch {
-            AppLog.persistence.error("Visual metadata overrides could not be encoded: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Visual metadata overrides could not be encoded: \(error.localizedDescription, privacy: .private)")
         }
         cacheLock.unlock()
         NotificationCenter.default.post(name: .medioVisualMetadataOverridesDidChange, object: self, userInfo: ["path": path])
@@ -98,7 +100,7 @@ final class UserDefaultsVisualMetadataOverridesRepository: VisualMetadataOverrid
             cachedOverrides = decoded
             return decoded
         } catch {
-            AppLog.persistence.error("Visual metadata overrides were corrupt and have been reset: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Visual metadata overrides were corrupt and have been reset: \(error.localizedDescription, privacy: .private)")
             defaults.removeObject(forKey: key)
             cachedOverrides = [:]
             return [:]
@@ -182,7 +184,7 @@ final class UserDefaultsCustomSongColorsRepository: CustomSongColorsRepository, 
             let data = try JSONEncoder().encode(all)
             defaults.set(data, forKey: key)
         } catch {
-            AppLog.persistence.error("Custom song colors could not be encoded: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Custom song colors could not be encoded: \(error.localizedDescription, privacy: .private)")
         }
         NotificationCenter.default.post(name: .medioCustomSongColorsDidChange, object: self, userInfo: ["path": path])
     }
@@ -192,7 +194,7 @@ final class UserDefaultsCustomSongColorsRepository: CustomSongColorsRepository, 
         do {
             return try JSONDecoder().decode([String: [UInt32]].self, from: data)
         } catch {
-            AppLog.persistence.error("Custom song colors were corrupt and have been reset: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Custom song colors were corrupt and have been reset: \(error.localizedDescription, privacy: .private)")
             defaults.removeObject(forKey: key)
             return [:]
         }
@@ -220,37 +222,133 @@ extension UIColor {
 
 // MARK: - Private extensions
 
-private extension String {
+extension String {
     var medioSearchNormalized: String {
         trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    var nilIfEmpty: String? {
+    fileprivate var nilIfEmpty: String? {
         let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 }
 
-private enum SearchMatch {
+enum SearchContentScope: String, CaseIterable, Identifiable, Sendable {
+    case all, songs, albums, artists, lyrics
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .all: String(localized: "All")
+        case .songs: String(localized: "Songs")
+        case .albums: String(localized: "Albums")
+        case .artists: String(localized: "Artists")
+        case .lyrics: String(localized: "Lyrics")
+        }
+    }
+    var symbol: String {
+        switch self { case .all: "magnifyingglass"; case .songs: "music.note"; case .albums: "square.stack"; case .artists: "person.2"; case .lyrics: "quote.bubble" }
+    }
+}
+
+enum SearchResultSort: String, CaseIterable, Identifiable, Sendable {
+    case relevance, title
+    var id: Self { self }
+    var title: String { self == .relevance ? String(localized: "Relevance") : String(localized: "Title") }
+    var symbol: String { self == .relevance ? "sparkle.magnifyingglass" : "textformat.abc" }
+}
+
+private enum SearchResultOrdering {
+    static func score(_ name: String, query: String) -> Int {
+        let name = name.medioSearchNormalized
+        guard !query.isEmpty else { return 0 }
+        if name == query { return 1000 }
+        if name.hasPrefix(query) { return 900 }
+        if name.contains(query) { return 800 }
+        if query.split(whereSeparator: \.isWhitespace).allSatisfy({ name.contains($0) }) { return 700 }
+        return 0
+    }
+    static func songScore(_ song: FileInfo, query: String, lyricMatch: Bool) -> Int {
+        max(score(song.displayName, query: query),
+            score(song.author ?? "", query: query) / 2,
+            score(song.album ?? "", query: query) / 3,
+            lyricMatch ? 600 : 0)
+    }
+    static func songs(_ songs: [FileInfo], query: String, sort: SearchResultSort, matches: [String: LyricSearchMatch]) -> [FileInfo] {
+        if sort == .relevance && query.isEmpty { return songs }
+        return songs.sorted {
+            if sort == .relevance, !query.isEmpty {
+                let lhs = songScore($0, query: query, lyricMatch: matches[$0.id] != nil)
+                let rhs = songScore($1, query: query, lyricMatch: matches[$1.id] != nil)
+                if lhs != rhs { return lhs > rhs }
+            }
+            let names = $0.displayName.localizedStandardCompare($1.displayName)
+            return names == .orderedSame ? $0.id < $1.id : names == .orderedAscending
+        }
+    }
+    static func collections<T>(_ values: [T], query: String, sort: SearchResultSort, name: (T) -> String, songs: (T) -> [FileInfo]) -> [T] {
+        if sort == .relevance && query.isEmpty { return values }
+        return values.sorted {
+            if sort == .relevance, !query.isEmpty {
+                let a = score(name($0), query: query), b = score(name($1), query: query)
+                if a != b { return a > b }
+            }
+            return name($0).localizedStandardCompare(name($1)) == .orderedAscending
+        }
+    }
+}
+
+enum SearchMatch {
     static func file(_ item: FileInfo, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        return LibrarySearchTextIndex.shared.fileMatches(id: item.id, query: query)
-            || [item.displayName, item.author ?? "", item.album ?? ""]
-                .contains { $0.lowercased().contains(query) }
+        file(item, plan: SmartLibrarySearch.shared.plan(query))
+    }
+
+    static func file(_ item: FileInfo, plan: SmartLibrarySearch.Plan) -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard !plan.text.isEmpty || !plan.filters.isEmpty else { return true }
+        return SmartLibrarySearch.shared.matches(item, plan: plan)
     }
 
     static func album(_ album: ShadowAlbum, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        return LibrarySearchTextIndex.shared.albumMatches(name: album.name, query: query)
-            || album.name.lowercased().contains(query)
-            || album.songs.contains { file($0, query: query) }
+        self.album(album, plan: SmartLibrarySearch.shared.plan(query))
+    }
+
+    static func album(_ album: ShadowAlbum, plan: SmartLibrarySearch.Plan) -> Bool {
+        guard !Task.isCancelled else { return false }
+        return collection(name: album.name, songs: album.songs, plan: plan)
     }
 
     static func artist(_ artist: ShadowArtist, query: String) -> Bool {
-        guard !query.isEmpty else { return true }
-        return LibrarySearchTextIndex.shared.artistMatches(name: artist.name, query: query)
-            || artist.name.lowercased().contains(query)
-            || artist.songs.contains { file($0, query: query) }
+        self.artist(artist, plan: SmartLibrarySearch.shared.plan(query))
+    }
+
+    static func artist(_ artist: ShadowArtist, plan: SmartLibrarySearch.Plan) -> Bool {
+        guard !Task.isCancelled else { return false }
+        return collection(name: artist.name, songs: artist.songs, plan: plan)
+    }
+
+    private static func collection(name: String, songs: [FileInfo], plan: SmartLibrarySearch.Plan) -> Bool {
+        let name = name.medioSearchNormalized
+        let nameMatches = plan.text.split(whereSeparator: \.isWhitespace).allSatisfy { name.contains($0) }
+        if nameMatches {
+            if plan.filters.isEmpty { return true }
+            // A collection name can match even when its songs have incomplete tags.
+            // Metadata filters still require an actual matching song in that collection.
+            let filters = SmartLibrarySearch.Plan(text: "", filters: plan.filters)
+            if songs.contains(where: { file($0, plan: filters) }) { return true }
+        }
+        return songs.contains { file($0, plan: plan) }
+    }
+}
+
+private func cancellableBackgroundWork<Value: Sendable>(
+    priority: TaskPriority,
+    operation: @escaping @Sendable () async -> Value
+) async -> Value {
+    let worker = Task.detached(priority: priority, operation: operation)
+    return await withTaskCancellationHandler {
+        await worker.value
+    } onCancel: {
+        worker.cancel()
     }
 }
 
@@ -331,13 +429,13 @@ final class PlaybackEventsViewModel: ScreenViewModel {
                             after: 1
                         )
                     } catch {
-                        AppLog.persistence.error("Now Playing notification could not be scheduled: \(error.localizedDescription, privacy: .public)")
+                        AppLog.persistence.error("Now Playing notification could not be scheduled: \(error.localizedDescription, privacy: .private)")
                     }
                 }
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest(playbackStore.$nowPlaying, playbackStore.$playback)
+        Publishers.CombineLatest(playbackStore.$nowPlaying, playbackStore.clock.$value)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] item, playback in
                 self?.trackListening(item: item, playback: playback)
@@ -367,7 +465,7 @@ final class PlaybackEventsViewModel: ScreenViewModel {
                     do {
                         try await repository.appendSession(finalized)
                     } catch {
-                        AppLog.persistence.error("Final listening session could not be saved: \(error.localizedDescription, privacy: .public)")
+                        AppLog.persistence.error("Final listening session could not be saved: \(error.localizedDescription, privacy: .private)")
                     }
                 }
             }
@@ -433,7 +531,7 @@ final class PlaybackEventsViewModel: ScreenViewModel {
             do {
                 try await repository.appendSession(finalized)
             } catch {
-                AppLog.persistence.error("Listening session could not be saved: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Listening session could not be saved: \(error.localizedDescription, privacy: .private)")
             }
         }
     }
@@ -512,16 +610,20 @@ struct HomePrioritySlot: Hashable, Identifiable {
 @MainActor
 final class HomeViewModel: ScreenViewModel {
     @Published var query: String = ""
+    @Published private(set) var isFiltering = false
     @Published private(set) var prioritySlots: [HomePrioritySlot] = []
     @Published private(set) var filteredItems: [FileInfo] = []
 
-    private let libraryStore: LibraryStore
+    private let collectionStore: CollectionStore
+    let libraryStore: LibraryStore
     private let playbackService: PlaybackService
     private let settingsStore: SettingsStore
     private let playMediaUseCase: PlayMediaUseCase
     private var cancellables: Set<AnyCancellable> = []
+    private var recomputeTask: Task<Void, Never>?
 
-    init(libraryStore: LibraryStore, playbackService: PlaybackService, settingsStore: SettingsStore, playMediaUseCase: PlayMediaUseCase = PlayMediaUseCase()) {
+    init(collectionStore: CollectionStore = .shared, libraryStore: LibraryStore, playbackService: PlaybackService, settingsStore: SettingsStore, playMediaUseCase: PlayMediaUseCase = PlayMediaUseCase()) {
+        self.collectionStore = collectionStore
         self.libraryStore = libraryStore
         self.playbackService = playbackService
         self.settingsStore = settingsStore
@@ -542,9 +644,12 @@ final class HomeViewModel: ScreenViewModel {
         $query
             .map(\.medioSearchNormalized)
             .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(300), scheduler: DispatchQueue.main)
+            .handleEvents(receiveOutput: { [weak self] _ in self?.isFiltering = true })
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRecompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.scheduleRecompute() }.store(in: &cancellables)
         Publishers.CombineLatest4(
             settingsStore.$homeSortBy,
             settingsStore.$homeSortAscending,
@@ -574,11 +679,14 @@ final class HomeViewModel: ScreenViewModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRecompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioCollectionsDidChange)
+            .sink { [weak self] _ in self?.scheduleRecompute() }.store(in: &cancellables)
         recompute()
     }
 
-    convenience init(libraryStore: LibraryStore, playbackService: PlaybackService) {
+    convenience init(collectionStore: CollectionStore = .shared, libraryStore: LibraryStore, playbackService: PlaybackService) {
         self.init(
+            collectionStore: collectionStore,
             libraryStore: libraryStore,
             playbackService: playbackService,
             settingsStore: SettingsStore()
@@ -586,12 +694,14 @@ final class HomeViewModel: ScreenViewModel {
     }
 
     deinit {
+        recomputeTask?.cancel()
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
     }
 
     func recompute() {
         let q = query.medioSearchNormalized
+        let plan = SmartLibrarySearch.shared.plan(q)
         let rawPrioritySlots = makePrioritySlots()
         prioritySlots = q.isEmpty
             ? rawPrioritySlots
@@ -603,21 +713,37 @@ final class HomeViewModel: ScreenViewModel {
         })
         let regularItems = homeItemsIncludingFavoritesShadow()
             .filter { !pinnedFolderPaths.contains($0.id) }
-        filteredItems = sortedHomeItems(regularItems.filter { SearchMatch.file($0, query: q) })
+        recomputeTask?.cancel()
+        isFiltering = false
+        let sort = settingsStore.homeSortBy, ascending = settingsStore.homeSortAscending
+        let savedID = CollectionStore.savedID
+        if regularItems.count < 500 {
+            filteredItems = sortedHomeItems(regularItems.filter { $0.id.hasPrefix("medio://") ? (q.isEmpty || $0.displayName.medioSearchNormalized.contains(q)) : SearchMatch.file($0, plan: plan) })
+        } else {
+            isFiltering = true
+            recomputeTask = Task { [weak self] in
+                let result = await cancellableBackgroundWork(priority: .userInitiated) {
+                    let matches = regularItems.filter { !Task.isCancelled && ($0.id.hasPrefix("medio://") ? (q.isEmpty || $0.displayName.medioSearchNormalized.contains(q)) : SearchMatch.file($0, plan: plan)) }
+                    let saved = matches.filter { $0.id == savedID }
+                    return saved + FileSortOrdering.sorted(matches.filter { $0.id != savedID }, by: sort, ascending: ascending)
+                }
+                guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q else { return }
+                self.filteredItems = result
+                self.isFiltering = false
+            }
+        }
     }
 
     private func scheduleRecompute() {
+        isFiltering = true
         scheduleCoalescedUpdate(key: "home.recompute") { [weak self] in
             self?.recompute()
         }
     }
 
     private func sortedHomeItems(_ items: [FileInfo]) -> [FileInfo] {
-        FileSortOrdering.sorted(
-            items,
-            by: settingsStore.homeSortBy,
-            ascending: settingsStore.homeSortAscending
-        )
+        let regular = FileSortOrdering.sorted(items.filter { $0.id != CollectionStore.savedID }, by: settingsStore.homeSortBy, ascending: settingsStore.homeSortAscending)
+        return items.filter { $0.id == CollectionStore.savedID } + regular
     }
 
     func play(_ item: FileInfo) async {
@@ -631,7 +757,7 @@ final class HomeViewModel: ScreenViewModel {
     }
 
     private func homeItemsIncludingFavoritesShadow() -> [FileInfo] {
-        var items = libraryStore.homeItems
+        var items = libraryStore.homeItems + collectionStore.homeItems
         if !(settingsStore.priorityFoldersCount > 0 && settingsStore.favoritesPriorityFolderEnabled),
            !libraryStore.favorites.isEmpty {
             items.append(MedioShadowFolder.favorites)
@@ -663,6 +789,7 @@ final class HomeViewModel: ScreenViewModel {
     }
 
     private func folderInfo(for path: String) -> FileInfo? {
+        if let reference = RemoteFolderReference(path) { return FileInfo(id: path, isDirectory: true, displayName: reference.title) }
         guard let resolvedPath = resolvedPriorityFolderPath(for: path) else { return nil }
         if let item = libraryStore.allItems.first(where: { $0.id == resolvedPath && $0.isDirectory }) {
             return item
@@ -762,11 +889,12 @@ final class HomeViewModel: ScreenViewModel {
 @MainActor
 final class LibraryViewModel: ScreenViewModel {
     @Published var query: String = ""
+    @Published private(set) var isFiltering = false
     @Published private(set) var filteredAlbums: [ShadowAlbum] = []
     @Published private(set) var filteredArtists: [ShadowArtist] = []
     @Published private(set) var filteredSongs: [FileInfo] = []
 
-    private let libraryStore: LibraryStore
+    let libraryStore: LibraryStore
     private let playbackService: PlaybackService
     private let settingsStore: SettingsStore
     private let playMediaUseCase: PlayMediaUseCase
@@ -791,9 +919,12 @@ final class LibraryViewModel: ScreenViewModel {
         $query
             .map(\.medioSearchNormalized)
             .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(300), scheduler: DispatchQueue.main)
+            .handleEvents(receiveOutput: { [weak self] _ in self?.isFiltering = true })
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRecompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.scheduleRecompute() }.store(in: &cancellables)
         Publishers.CombineLatest(self.settingsStore.$homeSortBy, self.settingsStore.$homeSortAscending)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in self?.scheduleRecompute() }
@@ -817,6 +948,7 @@ final class LibraryViewModel: ScreenViewModel {
 
     func recompute() {
         let q = query.medioSearchNormalized
+        let plan = SmartLibrarySearch.shared.plan(q)
         let albums = libraryStore.albums
         let artists = libraryStore.artists
         let songs = libraryStore.librarySongs
@@ -825,11 +957,12 @@ final class LibraryViewModel: ScreenViewModel {
         let showUnknownArtists = settingsStore.showUnknownArtists
         let showUnknownAlbums = settingsStore.showUnknownAlbums
         recomputeTask?.cancel()
+        isFiltering = true
         recomputeTask = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
+            let result = await cancellableBackgroundWork(priority: .userInitiated) {
                 let albums = Self.sortedCollections(
                     albums.filter {
-                        (showUnknownAlbums || !isUnknownAlbumName($0.name)) && SearchMatch.album($0, query: q)
+                        (showUnknownAlbums || !isUnknownAlbumName($0.name)) && SearchMatch.album($0, plan: plan)
                     },
                     sort: sort,
                     ascending: ascending,
@@ -839,7 +972,7 @@ final class LibraryViewModel: ScreenViewModel {
                 )
                 let artists = Self.sortedCollections(
                     artists.filter {
-                        (showUnknownArtists || !isUnknownArtistName($0.name)) && SearchMatch.artist($0, query: q)
+                        (showUnknownArtists || !isUnknownArtistName($0.name)) && SearchMatch.artist($0, plan: plan)
                     },
                     sort: sort,
                     ascending: ascending,
@@ -848,20 +981,22 @@ final class LibraryViewModel: ScreenViewModel {
                     kind: { _ in "Artist" }
                 )
                 let songs = FileSortOrdering.sorted(
-                    songs.filter { !$0.isDirectory && SearchMatch.file($0, query: q) },
+                    songs.filter { !$0.isDirectory && SearchMatch.file($0, plan: plan) },
                     by: sort,
                     ascending: ascending
                 )
                 return (albums, artists, songs)
-            }.value
+            }
             guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q else { return }
             self.filteredAlbums = result.0
             self.filteredArtists = result.1
             self.filteredSongs = result.2
+            self.isFiltering = false
         }
     }
 
     private func scheduleRecompute() {
+        isFiltering = true
         scheduleCoalescedUpdate(key: "library.recompute") { [weak self] in
             self?.recompute()
         }
@@ -879,34 +1014,29 @@ final class LibraryViewModel: ScreenViewModel {
             return ascending ? values : Array(values.reversed())
         }
 
-        let ordered = values.sorted { lhs, rhs in
-            let lhsName = name(lhs)
-            let rhsName = name(rhs)
-            let nameComparison = lhsName.localizedCaseInsensitiveCompare(rhsName)
-            let nameBefore = nameComparison == .orderedAscending
-
+        let decorated = values.map { value in
+            let tracks = songs(value)
+            let date: Date
             switch sort {
-            case .added:
-                return false
-            case .name:
-                return nameBefore
-            case .kind:
-                let comparison = kind(lhs).localizedCaseInsensitiveCompare(kind(rhs))
-                return comparison == .orderedSame ? nameBefore : comparison == .orderedAscending
-            case .dateModified:
-                let lhsDate = songs(lhs).map(FileSortOrdering.dateModified(for:)).max() ?? .distantPast
-                let rhsDate = songs(rhs).map(FileSortOrdering.dateModified(for:)).max() ?? .distantPast
-                return lhsDate == rhsDate ? nameBefore : lhsDate < rhsDate
-            case .releaseDate:
-                let lhsDate = songs(lhs).map(FileSortOrdering.releaseDate(for:)).max() ?? .distantPast
-                let rhsDate = songs(rhs).map(FileSortOrdering.releaseDate(for:)).max() ?? .distantPast
-                return lhsDate == rhsDate ? nameBefore : lhsDate < rhsDate
-            case .size:
-                let lhsSize = songs(lhs).reduce(0) { $0 + ($1.fileSizeBytes ?? 0) }
-                let rhsSize = songs(rhs).reduce(0) { $0 + ($1.fileSizeBytes ?? 0) }
-                return lhsSize == rhsSize ? nameBefore : lhsSize < rhsSize
+            case .dateModified: date = tracks.map(FileSortOrdering.dateModified(for:)).max() ?? .distantPast
+            case .releaseDate: date = tracks.map(FileSortOrdering.releaseDate(for:)).max() ?? .distantPast
+            default: date = .distantPast
             }
+            let size = sort == .size ? tracks.reduce(0) { $0 + ($1.fileSizeBytes ?? 0) } : 0
+            return (value: value, name: name(value), kind: sort == .kind ? kind(value) : "", date: date, size: size)
         }
+        let ordered = decorated.sorted { lhs, rhs in
+            let nameBefore = lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            switch sort {
+            case .added: return false
+            case .name: return nameBefore
+            case .kind:
+                let comparison = lhs.kind.localizedCaseInsensitiveCompare(rhs.kind)
+                return comparison == .orderedSame ? nameBefore : comparison == .orderedAscending
+            case .dateModified, .releaseDate: return lhs.date == rhs.date ? nameBefore : lhs.date < rhs.date
+            case .size: return lhs.size == rhs.size ? nameBefore : lhs.size < rhs.size
+            }
+        }.map { $0.value }
         return ascending ? ordered : Array(ordered.reversed())
     }
 
@@ -924,22 +1054,40 @@ final class LibraryViewModel: ScreenViewModel {
 @MainActor
 final class SearchSongsViewModel: ScreenViewModel {
     @Published var query: String = ""
+    @Published var selectedFilters: Set<String> = [] {
+        didSet { if selectedFilters != oldValue { markQueryPending(); recompute() } }
+    }
+    @Published var scope: SearchContentScope = .all { didSet { if scope != oldValue { markQueryPending(); recompute() } } }
+    @Published var sort: SearchResultSort = .relevance { didSet { if sort != oldValue { updateVisibleResults() } } }
+    @Published private(set) var visibleSongs: [FileInfo] = []
+    @Published private(set) var visibleAlbums: [ShadowAlbum] = []
+    @Published private(set) var visibleArtists: [ShadowArtist] = []
+    @Published private(set) var isFiltering = false
     @Published private(set) var filteredArtists: [ShadowArtist] = []
     @Published private(set) var filteredAlbums: [ShadowAlbum] = []
     @Published private(set) var filteredSongs: [FileInfo] = []
     @Published private(set) var lyricMatches: [String: LyricSearchMatch] = [:]
 
-    private let libraryStore: LibraryStore
+    let libraryStore: LibraryStore
     private let playbackService: PlaybackService
     private let lyricsRepository: LyricsRepository?
     private let settingsStore: SettingsStore?
     private let playMediaUseCase: PlayMediaUseCase
     private var loadedLyricIDs: Set<String> = []
-    private var lyricTextCache: [String: String] = [:]
     private var lyricLineIndex: [String: [LyricSearchLine]] = [:]
+    private var visibleResultTask: Task<Void, Never>?
+    private var visibleResultGeneration = 0
+    private var isSortingResults = false
+    private var isQueryPending = false
     private var searchFilterTask: Task<Void, Never>?
     private var songFilterTask: Task<Void, Never>?
     private var lyricSearchTask: Task<Void, Never>?
+    private var songFilterGeneration = 0
+    private var queryGeneration: UInt64 = 0
+    private var lyricSearchGeneration: UInt64 = 0
+    private var isFilteringMetadata = false
+    private var isFilteringSongs = false
+    private var isSearchingLyrics = false
     private var cancellables: Set<AnyCancellable> = []
 
     init(
@@ -962,9 +1110,12 @@ final class SearchSongsViewModel: ScreenViewModel {
         $query
             .map(\.medioSearchNormalized)
             .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(200), scheduler: DispatchQueue.main)
+            .handleEvents(receiveOutput: { [weak self] _ in self?.markQueryPending() })
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRecompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.scheduleRecompute() }.store(in: &cancellables)
         settingsStore?.$showUnknownArtists
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRecompute() }
@@ -973,10 +1124,25 @@ final class SearchSongsViewModel: ScreenViewModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.scheduleRecompute() }
             .store(in: &cancellables)
+        ArtistCountryStore.shared.$revision.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.scheduleRecompute() }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioLyricsAvailabilityDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                if let path = notification.userInfo?["path"] as? String {
+                    let identity = RemoteMediaIdentity(path)?.lyricsIdentity ?? path
+                    let ids = self.loadedLyricIDs.filter { (RemoteMediaIdentity($0)?.lyricsIdentity ?? $0) == identity }
+                    for id in ids { self.loadedLyricIDs.remove(id); self.lyricLineIndex[id] = nil; self.lyricMatches[id] = nil }
+                } else {
+                    self.loadedLyricIDs = []; self.lyricLineIndex = [:]; self.lyricMatches = [:]
+                }
+                self.markQueryPending(); self.recompute()
+            }.store(in: &cancellables)
         recompute()
     }
 
     deinit {
+        visibleResultTask?.cancel()
         searchFilterTask?.cancel()
         songFilterTask?.cancel()
         lyricSearchTask?.cancel()
@@ -984,94 +1150,250 @@ final class SearchSongsViewModel: ScreenViewModel {
         cancellables.removeAll()
     }
 
+    func toggleFilter(_ phrase: String) {
+        guard SmartLibrarySearch.phrases.contains(phrase) else { return }
+        var next = selectedFilters
+        if next.remove(phrase) == nil {
+            let exclusivePairs = [
+                ["with lyrics", "without lyrics"],
+                ["instrumental", "with vocals"],
+                ["music only", "videos only"]
+            ]
+            for pair in exclusivePairs where pair.contains(phrase) { next.subtract(pair) }
+            next.insert(phrase)
+        }
+        selectedFilters = next
+    }
+
+    func clearFilters() { selectedFilters = [] }
+
     func recompute() {
+        isQueryPending = false
         let q = query.medioSearchNormalized
+        let currentQueryGeneration = queryGeneration
+        let plan = SmartLibrarySearch.shared.plan(q, filters: scope == .lyrics ? [] : selectedFilters)
         let artists = libraryStore.artists
         let albums = libraryStore.albums
         let songs = libraryStore.librarySongs
-        let currentLyricMatches = lyricMatches
+        let countries = countrySearchText(for: songs, plan: plan)
+        let searchesLyricContent = scope == .lyrics || (scope == .all && !q.isEmpty)
+        if !searchesLyricContent { lyricMatches = [:] }
+        let currentLyricMatches = lyricMatches.filter { $0.value.query == q }
+        let metadataFilters = SmartLibrarySearch.Plan(text: "", filters: plan.filters)
         let showUnknownArtists = settingsStore?.showUnknownArtists ?? true
         let showUnknownAlbums = settingsStore?.showUnknownAlbums ?? true
+        songFilterGeneration += 1
+        let generation = songFilterGeneration
+        songFilterTask?.cancel()
+        lyricSearchGeneration &+= 1
+        lyricSearchTask?.cancel()
+        isSearchingLyrics = false
         searchFilterTask?.cancel()
+        isFiltering = true
+        isFilteringMetadata = true
+        isFilteringSongs = false
         searchFilterTask = Task { [weak self] in
-            let result = await Task.detached(priority: .userInitiated) {
+            let result = await cancellableBackgroundWork(priority: .userInitiated) {
                 let artists = artists.filter { artist in
                     (showUnknownArtists || !isUnknownArtistName(artist.name))
-                        && SearchMatch.artist(artist, query: q)
+                        && SearchMatch.artist(artist, plan: plan)
                 }
                 let albums = albums.filter { album in
                     (showUnknownAlbums || !isUnknownAlbumName(album.name))
-                        && SearchMatch.album(album, query: q)
+                        && SearchMatch.album(album, plan: plan)
                 }
                 let songs = songs.filter { song in
-                    guard !song.isDirectory else { return false }
-                    return q.isEmpty
-                        || SearchMatch.file(song, query: q)
-                        || currentLyricMatches[song.id]?.query == q
+                    guard !Task.isCancelled, !song.isDirectory else { return false }
+                    return (q.isEmpty && plan.filters.isEmpty)
+                        || SearchMatch.file(song, plan: plan)
+                        || (SearchMatch.file(song, plan: metadataFilters)
+                            && (countries[song.id]?.contains(q) == true || currentLyricMatches[song.id] != nil))
                 }
                 return (artists, albums, songs)
-            }.value
-            guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q else { return }
+            }
+            guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q,
+                  self.queryGeneration == currentQueryGeneration else { return }
             self.filteredArtists = result.0
             self.filteredAlbums = result.1
-            self.filteredSongs = result.2
+            if self.songFilterGeneration == generation { self.filteredSongs = result.2 }
+            self.isFilteringMetadata = false
+            self.updateVisibleResults()
+            self.updateFilteringState()
         }
         if q.isEmpty {
             lyricSearchTask?.cancel()
             lyricMatches = [:]
+            if scope == .lyrics { refreshLyricMatches(query: q) }
             return
         }
-        refreshLyricMatches(query: q)
+        if searchesLyricContent { refreshLyricMatches(query: q) }
     }
 
     private func scheduleRecompute() {
+        isFiltering = true
         scheduleCoalescedUpdate(key: "search.recompute") { [weak self] in
             self?.recompute()
         }
     }
 
+    private func markQueryPending() {
+        isQueryPending = true
+        visibleResultGeneration &+= 1
+        visibleResultTask?.cancel()
+        isSortingResults = false
+        queryGeneration &+= 1
+        lyricSearchGeneration &+= 1
+        searchFilterTask?.cancel()
+        songFilterTask?.cancel()
+        lyricSearchTask?.cancel()
+        isFilteringMetadata = false
+        isFilteringSongs = false
+        isSearchingLyrics = false
+        lyricMatches = [:]
+        isFiltering = true
+    }
+
+    private func updateFilteringState() {
+        isFiltering = isQueryPending || isFilteringMetadata || isFilteringSongs || isSearchingLyrics || isSortingResults
+    }
+
     func playSong(_ song: FileInfo) async {
-        guard !song.isDirectory else { return }
+        guard !song.isDirectory, [.all, .songs, .lyrics].contains(scope), visibleSongs.contains(where: { $0.id == song.id }) else { return }
         await playMediaUseCase.execute(
             selected: song,
-            context: .explicit(files: libraryStore.librarySongs),
+            context: .explicit(files: visibleSongs),
             libraryStore: libraryStore,
             playbackService: playbackService
         )
     }
 
     private func recomputeFilteredSongs(query q: String) {
+        let currentQueryGeneration = queryGeneration
+        let plan = SmartLibrarySearch.shared.plan(q, filters: scope == .lyrics ? [] : selectedFilters)
         let songs = libraryStore.librarySongs
-        let matches = lyricMatches
+        let countries = countrySearchText(for: songs, plan: plan)
+        let matches = lyricMatches.filter { $0.value.query == q }
+        let metadataFilters = SmartLibrarySearch.Plan(text: "", filters: plan.filters)
+        songFilterGeneration += 1
+        let generation = songFilterGeneration
         songFilterTask?.cancel()
+        isFilteringSongs = true
+        isFiltering = true
         songFilterTask = Task { [weak self] in
-            let filtered = await Task.detached(priority: .userInitiated) {
+            let filtered = await cancellableBackgroundWork(priority: .userInitiated) {
                 songs.filter { song in
-                    guard !song.isDirectory else { return false }
-                    return SearchMatch.file(song, query: q) || matches[song.id]?.query == q
+                    guard !Task.isCancelled, !song.isDirectory else { return false }
+                    return SearchMatch.file(song, plan: plan)
+                        || (SearchMatch.file(song, plan: metadataFilters)
+                            && (countries[song.id]?.contains(q) == true || matches[song.id] != nil))
                 }
-            }.value
-            guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q else { return }
+            }
+            guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q,
+                  self.songFilterGeneration == generation,
+                  self.queryGeneration == currentQueryGeneration else { return }
             self.filteredSongs = filtered
+            self.isFilteringSongs = false
+            self.updateVisibleResults()
+            self.updateFilteringState()
         }
     }
 
+    private func updateVisibleResults() {
+        visibleResultGeneration += 1
+        let generation = visibleResultGeneration
+        visibleResultTask?.cancel()
+        let scope = scope, sort = sort, query = query.medioSearchNormalized
+        let rankingQuery = query
+        let currentQueryGeneration = queryGeneration
+        let songs = filteredSongs, albums = filteredAlbums, artists = filteredArtists, matches = lyricMatches
+        isSortingResults = true; updateFilteringState()
+        visibleResultTask = Task { [weak self] in
+            let result = await cancellableBackgroundWork(priority: .userInitiated) {
+                let visibleSongs = [.all, .songs, .lyrics].contains(scope)
+                    ? SearchResultOrdering.songs(scope == .lyrics ? songs.filter { matches[$0.id]?.query == query } : songs,
+                                                 query: rankingQuery, sort: sort, matches: matches) : []
+                let visibleAlbums = [.all, .albums].contains(scope)
+                    ? SearchResultOrdering.collections(albums, query: rankingQuery, sort: sort, name: { $0.name }, songs: { $0.songs }) : []
+                let visibleArtists = [.all, .artists].contains(scope)
+                    ? SearchResultOrdering.collections(artists, query: rankingQuery, sort: sort, name: { $0.name }, songs: { $0.songs }) : []
+                return (visibleSongs, visibleAlbums, visibleArtists)
+            }
+            guard !Task.isCancelled, let self, self.visibleResultGeneration == generation,
+                  self.queryGeneration == currentQueryGeneration else { return }
+            self.visibleSongs = result.0; self.visibleAlbums = result.1; self.visibleArtists = result.2
+            self.isSortingResults = false; self.updateFilteringState()
+        }
+    }
+
+    func songMatchReason(_ song: FileInfo) -> String? {
+        let text = query.medioSearchNormalized
+        guard !text.isEmpty else { return nil }
+        if SearchResultOrdering.score(song.displayName, query: text) > 0 { return nil }
+        if lyricMatches[song.id]?.query == query.medioSearchNormalized { return String(localized: "Lyrics") }
+        if let artist = song.author, SearchResultOrdering.score(artist, query: text) > 0 { return String(localized: "Artist") + ": " + artist }
+        if let album = song.album, SearchResultOrdering.score(album, query: text) > 0 { return String(localized: "Album") + ": " + album }
+        if let genre = song.genre, SearchResultOrdering.score(genre, query: text) > 0 { return String(localized: "Genre") + ": " + genre }
+        if let year = song.year, year.contains(text) { return String(localized: "Year") + ": " + year }
+        let country = ArtistCountryStore.shared.searchText(for: song.author)
+        if country.medioSearchNormalized.contains(text) { return String(localized: "Country") + ": " + country }
+        return String(localized: "Song Metadata")
+    }
+    func albumMatchReason(_ album: ShadowAlbum) -> String? {
+        let text = SmartLibrarySearch.shared.plan(query.medioSearchNormalized).text
+        return !query.isEmpty && SearchResultOrdering.score(album.name, query: text) == 0 ? String(localized: "Includes matching songs") : nil
+    }
+    func artistMatchReason(_ artist: ShadowArtist) -> String? {
+        let text = SmartLibrarySearch.shared.plan(query.medioSearchNormalized).text
+        return !query.isEmpty && SearchResultOrdering.score(artist.name, query: text) == 0 ? String(localized: "Includes matching songs") : nil
+    }
+
+    private func countrySearchText(for songs: [FileInfo], plan: SmartLibrarySearch.Plan) -> [String: String] {
+        guard !plan.text.isEmpty else { return [:] }
+        var byArtist: [String: String] = [:]
+        var bySong: [String: String] = [:]
+        for song in songs {
+            let artist = song.author ?? ""
+            let text: String
+            if let cached = byArtist[artist] { text = cached }
+            else {
+                text = ArtistCountryStore.shared.searchText(for: song.author).medioSearchNormalized
+                byArtist[artist] = text
+            }
+            bySong[song.id] = text
+        }
+        return bySong
+    }
+
     private func refreshLyricMatches(query q: String) {
+        lyricSearchGeneration &+= 1
+        let generation = lyricSearchGeneration
+        let currentQueryGeneration = queryGeneration
         lyricSearchTask?.cancel()
         guard let lyricsRepository else { return }
         let librarySongs = libraryStore.librarySongs
         let existingIndex = lyricLineIndex
         let loadedIDs = loadedLyricIDs
+        isSearchingLyrics = true
+        updateFilteringState()
 
         lyricSearchTask = Task { [weak self] in
-            let initial = await Task.detached(priority: .utility) {
+            defer {
+                if let self, self.lyricSearchGeneration == generation,
+                   self.queryGeneration == currentQueryGeneration,
+                   self.query.medioSearchNormalized == q {
+                    self.isSearchingLyrics = false
+                    self.lyricSearchTask = nil
+                    self.updateFilteringState()
+                }
+            }
+            let initial = await cancellableBackgroundWork(priority: .utility) {
                 let songs = librarySongs.filter { !$0.isDirectory }
                 return (
                     Self.makeLyricMatches(query: q, songs: songs, index: existingIndex),
                     songs.filter { !loadedIDs.contains($0.id) },
                     songs
                 )
-            }.value
+            }
             guard !Task.isCancelled, let self, self.query.medioSearchNormalized == q else { return }
             if initial.0 != self.lyricMatches {
                 self.lyricMatches = initial.0
@@ -1082,26 +1404,26 @@ final class SearchSongsViewModel: ScreenViewModel {
             guard !missingSongs.isEmpty else { return }
 
             if let batchRepository = lyricsRepository as? LyricsSearchRepository {
-                let paths = missingSongs.map(\.id)
                 let loadedLyrics: [String: String]
                 do {
-                    loadedLyrics = try await batchRepository.loadLyricsForSearch(forMediaPaths: paths)
+                    loadedLyrics = try await batchRepository.loadLyricsForSearch(for: missingSongs)
                 } catch {
-                    AppLog.persistence.error("Lyrics search batch could not be loaded: \(error.localizedDescription, privacy: .public)")
+                    AppLog.persistence.error("Lyrics search batch could not be loaded: \(error.localizedDescription, privacy: .private)")
                     return
                 }
-                let loadedIndex = await Task.detached(priority: .utility) {
+                let loadedIndex = await cancellableBackgroundWork(priority: .utility) {
                     Self.makeLyricLineIndex(loadedLyrics)
-                }.value
+                }
                 guard !Task.isCancelled else { return }
-                self.loadedLyricIDs.formUnion(paths)
-                self.lyricTextCache.merge(loadedLyrics) { _, new in new }
+                self.loadedLyricIDs.formUnion(missingSongs.map(\.id))
                 self.lyricLineIndex.merge(loadedIndex) { _, new in new }
                 guard self.query.medioSearchNormalized == q else { return }
                 let index = self.lyricLineIndex
-                self.lyricMatches = await Task.detached(priority: .utility) {
+                let matches = await cancellableBackgroundWork(priority: .utility) {
                     Self.makeLyricMatches(query: q, songs: songs, index: index)
-                }.value
+                }
+                guard !Task.isCancelled, self.query.medioSearchNormalized == q else { return }
+                self.lyricMatches = matches
                 self.recomputeFilteredSongs(query: q)
                 return
             }
@@ -1126,22 +1448,24 @@ final class SearchSongsViewModel: ScreenViewModel {
                 }
             }
 
-            let loadedIndex = await Task.detached(priority: .utility) {
-                Self.makeLyricLineIndex(loadedLyrics)
-            }.value
+            let lyricsToIndex = loadedLyrics
+            let loadedIndex = await cancellableBackgroundWork(priority: .utility) {
+                Self.makeLyricLineIndex(lyricsToIndex)
+            }
 
             guard !Task.isCancelled else { return }
             if failedLoads > 0 {
                 AppLog.persistence.error("Lyrics search skipped \(failedLoads) unreadable file(s).")
             }
             self.loadedLyricIDs.formUnion(loadedIDs)
-            self.lyricTextCache.merge(loadedLyrics) { _, new in new }
             self.lyricLineIndex.merge(loadedIndex) { _, new in new }
             guard self.query.medioSearchNormalized == q else { return }
             let index = self.lyricLineIndex
-            self.lyricMatches = await Task.detached(priority: .utility) {
+            let matches = await cancellableBackgroundWork(priority: .utility) {
                 Self.makeLyricMatches(query: q, songs: songs, index: index)
-            }.value
+            }
+            guard !Task.isCancelled, self.query.medioSearchNormalized == q else { return }
+            self.lyricMatches = matches
             self.recomputeFilteredSongs(query: q)
         }
     }
@@ -1151,11 +1475,11 @@ final class SearchSongsViewModel: ScreenViewModel {
         songs: [FileInfo],
         index: [String: [LyricSearchLine]]
     ) -> [String: LyricSearchMatch] {
-        guard !q.isEmpty else { return [:] }
         var matches: [String: LyricSearchMatch] = [:]
         for song in songs {
+            guard !Task.isCancelled else { break }
             guard let lines = index[song.id],
-                  let line = lines.first(where: { $0.normalized.contains(q) }) else { continue }
+                  let line = lines.first(where: { q.isEmpty || $0.normalized.contains(q) }) else { continue }
             matches[song.id] = LyricSearchMatch(query: q, line: line.display)
         }
         return matches
@@ -1169,6 +1493,7 @@ final class SearchSongsViewModel: ScreenViewModel {
     nonisolated private static func makeLyricLineIndex(_ lyricsByPath: [String: String]) -> [String: [LyricSearchLine]] {
         lyricsByPath.mapValues { lyrics in
             lyrics.components(separatedBy: .newlines).compactMap { rawLine in
+                guard !Task.isCancelled else { return nil }
                 let cleaned = cleanLyricSearchLine(rawLine)
                 guard !cleaned.isEmpty else { return nil }
                 return LyricSearchLine(normalized: cleaned.medioSearchNormalized, display: cleaned)
@@ -1187,7 +1512,7 @@ final class SearchSongsViewModel: ScreenViewModel {
         return nil
     }
 
-    nonisolated private static func cleanLyricSearchLine(_ line: String) -> String {
+    nonisolated fileprivate static func cleanLyricSearchLine(_ line: String) -> String {
         var result = line.trimmingCharacters(in: .whitespacesAndNewlines)
         result = result.replacingOccurrences(
             of: #"\[[^\]]*\]"#,
@@ -1299,13 +1624,17 @@ final class FavoritesViewModel: ScreenViewModel {
         $query
             .map(\.medioSearchNormalized)
             .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(300), scheduler: DispatchQueue.main)
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.recompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recompute() }.store(in: &cancellables)
         Publishers.CombineLatest(self.settingsStore.$favoritesSortBy, self.settingsStore.$favoritesSortAscending)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in self?.recompute() }
             .store(in: &cancellables)
+        RemoteFavoriteStore.shared.$songs.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncFromStore() }.store(in: &cancellables)
         syncFromStore()
     }
 
@@ -1316,13 +1645,14 @@ final class FavoritesViewModel: ScreenViewModel {
 
     func syncFromStore() {
         let favoriteSet = libraryStore.favorites
-        allFavorites = libraryStore.librarySongs.filter { favoriteSet.contains($0.id) }
+        allFavorites = (libraryStore.librarySongs + RemoteFavoriteStore.shared.songs).filter { favoriteSet.contains($0.id) }
         recompute()
     }
 
     func recompute() {
         let q = query.medioSearchNormalized
-        let matches = allFavorites.filter { SearchMatch.file($0, query: q) }
+        let plan = SmartLibrarySearch.shared.plan(q)
+        let matches = allFavorites.filter { SearchMatch.file($0, plan: plan) }
         let sorted = matches.sorted { lhs, rhs in
             let nameComparison = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
             let nameBefore = nameComparison == .orderedSame ? lhs.id < rhs.id : nameComparison == .orderedAscending
@@ -1355,7 +1685,8 @@ final class FavoritesViewModel: ScreenViewModel {
             selected: item,
             context: .explicit(files: allFavorites),
             libraryStore: libraryStore,
-            playbackService: playbackService
+            playbackService: playbackService,
+            autoMixCollectionID: "favorites"
         )
     }
 }
@@ -1387,7 +1718,9 @@ final class QueueViewModel: ScreenViewModel {
             }
             .store(in: &cancellables)
 
-        playbackStore.$playback
+        playbackStore.clock.$value
+            .map { state in var controls = state; controls.positionMs = 0; return controls }
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] playback in
                 self?.playback = playback
@@ -1564,13 +1897,17 @@ final class FolderViewModel: ScreenViewModel {
         $query
             .map(\.medioSearchNormalized)
             .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(300), scheduler: DispatchQueue.main)
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in self?.recompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recompute() }.store(in: &cancellables)
         Publishers.CombineLatest(self.settingsStore.$homeSortBy, self.settingsStore.$homeSortAscending)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _, _ in self?.recompute() }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioCollectionsDidChange)
+            .sink { [weak self] _ in self?.load() }.store(in: &cancellables)
         load()
     }
 
@@ -1586,16 +1923,20 @@ final class FolderViewModel: ScreenViewModel {
             let suffix = String(item.id.dropFirst(pathWithSlash.count))
             return !suffix.contains("/")
         }
+        let references = Set(CollectionStore.shared.references(in: path))
+        let existing = Set(items.map(\.id))
+        items += libraryStore.allItems.filter { references.contains($0.id) && !existing.contains($0.id) }
         recompute()
     }
 
     func recompute() {
         let q = query.medioSearchNormalized
-        filtered = FileSortOrdering.sorted(
-            items.filter { SearchMatch.file($0, query: q) },
+        let plan = SmartLibrarySearch.shared.plan(q)
+        filtered = CollectionStore.shared.order(FileSortOrdering.sorted(
+            items.filter { SearchMatch.file($0, plan: plan) },
             by: settingsStore.homeSortBy,
             ascending: settingsStore.homeSortAscending
-        )
+        ), in: path)
     }
 
     func refresh(scanUseCase: ScanLibraryUseCase) async {
@@ -1607,9 +1948,10 @@ final class FolderViewModel: ScreenViewModel {
         guard !item.isDirectory else { return }
         await playMediaUseCase.execute(
             selected: item,
-            context: .folder(path: path),
+            context: .explicit(files: filtered.filter { !$0.isDirectory }),
             libraryStore: libraryStore,
-            playbackService: playbackService
+            playbackService: playbackService,
+            autoMixCollectionID: SavedCollection.folder(path, name: "").id
         )
     }
 
@@ -1636,7 +1978,7 @@ struct AlbumMetadataSummary: Equatable {
         genre: "NA",
         discNumbers: "NA",
         lyricsIncluded: "N",
-        credits: String(localized: "Album artist: NA • Author: NA • Writer: NA"),
+        credits: "",
         subtitleArtist: "Unknown Artist",
         subtitleYear: "NA"
     )
@@ -1648,14 +1990,14 @@ struct AlbumMetadataSummary: Equatable {
             genre: "NA",
             discNumbers: "NA",
             lyricsIncluded: "N",
-            credits: String(localized: "Album artist: NA • Author: NA • Writer: NA"),
+            credits: "",
             subtitleArtist: "Unknown Artist",
             subtitleYear: "NA"
         )
     }
 
     nonisolated static func make(songs: [FileInfo], songCountInAlbumFolders: Int) async -> AlbumMetadataSummary {
-        let tags = await AlbumTagReader.readTags(for: songs)
+        let tags = await AlbumTagReader.readTags(for: songs.filter { RemoteMediaIdentity($0.id) == nil })
         let overrides = songs.map { UserDefaultsVisualMetadataOverridesRepository.shared.loadOverride(forMediaPath: $0.id) }
         let genres = zip(songs, overrides).map { song, override in override?.genre ?? song.genre ?? tags[song.id]?.genre }
         let years = overrides.map { $0?.year }.merging(songs.map { $0.year ?? tags[$0.id]?.year })
@@ -1672,7 +2014,10 @@ struct AlbumMetadataSummary: Equatable {
             genre: uniqueOrNA(genres),
             discNumbers: uniqueOrNA(tags.map { $0.value.discNumber }),
             lyricsIncluded: hasLyrics ? "Y" : "N",
-            credits: String(localized: "Album artist: \(uniqueOrNA(albumArtists)) • Author: \(uniqueOrNA(authors)) • Writer: \(uniqueOrNA(writers))"),
+            credits: [(String(localized: "Album Artist"), uniqueOrNA(albumArtists)),
+                      (String(localized: "Artist"), uniqueOrNA(authors)),
+                      (String(localized: "Writer"), uniqueOrNA(writers))]
+                .filter { $0.1 != "NA" }.map { "\($0.0): \($0.1)" }.joined(separator: " • "),
             subtitleArtist: subtitleArtist,
             subtitleYear: subtitleYear
         )
@@ -1682,7 +2027,7 @@ struct AlbumMetadataSummary: Equatable {
         var seen: Set<String> = []
         var unique: [String] = []
         for raw in values {
-            guard let value = raw?.nilIfEmpty else { continue }
+            guard let value = raw?.nilIfEmpty, !["na", "n/a", "unknown artist"].contains(value.lowercased()) else { continue }
             let key = value.lowercased()
             guard !seen.contains(key) else { continue }
             seen.insert(key)
@@ -1704,13 +2049,13 @@ private struct AlbumTagInfo {
 
 private enum AlbumTagReader {
     static func readTags(for songs: [FileInfo]) async -> [String: AlbumTagInfo] {
-        await Task.detached(priority: .utility) {
+        await cancellableBackgroundWork(priority: .utility) {
             var result: [String: AlbumTagInfo] = [:]
             for song in songs where !Task.isCancelled {
                 result[song.id] = await readTag(for: song.id)
             }
             return result
-        }.value
+        }
     }
 
     private static func readTag(for path: String) async -> AlbumTagInfo {
@@ -1782,11 +2127,137 @@ private func shouldShowUnknownAlbum(_ album: ShadowAlbum, settingsStore: Setting
     settingsStore.showUnknownAlbums || !isUnknownAlbumName(album.name)
 }
 
+struct RemoteAlbumSource: Equatable {
+    let serverID: UUID
+    let albumID: String
+    var coverID: String?
+}
+struct RemoteArtistSource: Equatable {
+    let serverID: UUID
+    let artistID: String
+    var coverID: String?
+}
+
+extension RemoteCatalogItem {
+    func collectionFileInfo(serverID: UUID, localPath: String? = nil) -> FileInfo {
+        let media = mediaItem(serverID: serverID)
+        return FileInfo(id: localPath ?? media.id, isDirectory: false, displayName: media.title, author: media.artist,
+            album: media.album, durationMs: media.durationMs, genre: media.genre, year: media.year,
+            trackNumber: trackNumber.map(String.init), discNumber: discNumber.map(String.init),
+            fileModificationDate: fileModificationDate, fileSizeBytes: fileSizeBytes,
+            typeIdentifier: media.isVideo ? "public.movie" : "public.audio", musicDetails: musicDetails, embeddedMetadataFields: Set([("title", Optional(title)), ("artist", artist), ("album", album), ("genre", genre), ("year", year.map(String.init))].compactMap { $0.1?.isEmpty == false ? $0.0 : nil }))
+    }
+}
+
+/// Reads saved/associated lyrics once per song and keeps content search away from the UI actor.
+@MainActor
+private final class CollectionLyricsSearchIndex {
+    private struct Line: Sendable { let normalized: String; let display: String }
+    private let repository: LyricsRepository?
+    private var loadedIDs: Set<String> = []
+    private var lines: [String: [Line]] = [:]
+    private var task: Task<Void, Never>?
+    private var generation = 0
+
+    init(repository: LyricsRepository?) { self.repository = repository }
+    deinit { task?.cancel() }
+
+    func cancel() {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+    }
+
+    func invalidate(path: String?) {
+        cancel()
+        guard let path else { loadedIDs.removeAll(); lines.removeAll(); return }
+        let identity = RemoteMediaIdentity(path)?.lyricsIdentity ?? path
+        let changed = loadedIDs.filter { (RemoteMediaIdentity($0)?.lyricsIdentity ?? $0) == identity }
+        loadedIDs.subtract(changed)
+        for id in changed { lines.removeValue(forKey: id) }
+    }
+
+    func search(query: String, songs: [FileInfo], completion: @escaping @MainActor ([String: LyricSearchMatch]) -> Void) {
+        cancel()
+        guard let repository else { completion([:]); return }
+        let currentGeneration = generation
+        let loadedIDs = loadedIDs
+        let existingLines = lines
+        task = Task { [weak self] in
+            let missing = await cancellableBackgroundWork(priority: .utility) {
+                songs.filter { !$0.isDirectory && !loadedIDs.contains($0.id) }
+            }
+            var textByID: [String: String] = [:]
+            var completedIDs: Set<String> = []
+            if !missing.isEmpty {
+                if let batch = repository as? LyricsSearchRepository {
+                    do {
+                        textByID = try await batch.loadLyricsForSearch(for: missing)
+                        completedIDs.formUnion(missing.map(\.id))
+                    } catch {
+                        // Keep failures retryable; existing indexed lyrics remain searchable.
+                    }
+                } else {
+                    for song in missing {
+                        guard !Task.isCancelled else { return }
+                        do {
+                            if let text = try await repository.loadLyrics(forMediaPath: song.id) { textByID[song.id] = text }
+                            completedIDs.insert(song.id)
+                        } catch { }
+                    }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let texts = textByID
+            let result = await cancellableBackgroundWork(priority: .utility) {
+                var index = existingLines
+                for (id, text) in texts {
+                    guard !Task.isCancelled else { break }
+                    index[id] = text.components(separatedBy: .newlines).compactMap { raw in
+                        let display = SearchSongsViewModel.cleanLyricSearchLine(raw)
+                        return display.isEmpty ? nil : Line(normalized: display.medioSearchNormalized, display: display)
+                    }
+                }
+                var matches: [String: LyricSearchMatch] = [:]
+                for song in songs {
+                    guard !Task.isCancelled else { break }
+                    if let line = index[song.id]?.first(where: { query.isEmpty || $0.normalized.contains(query) }) {
+                        matches[song.id] = LyricSearchMatch(query: query, line: line.display)
+                    }
+                }
+                return (index, matches)
+            }
+            guard !Task.isCancelled, let self, self.generation == currentGeneration else { return }
+            self.loadedIDs.formUnion(completedIDs)
+            self.lines = result.0
+            self.task = nil
+            completion(result.1)
+        }
+    }
+}
+
 @MainActor
 final class AlbumViewModel: ScreenViewModel {
     let name: String
     let artistName: String?
+    private let includingServerID: UUID?
+    let remoteSource: RemoteAlbumSource?
+    var isRemote: Bool { remoteSource != nil }
+    @Published private(set) var remoteLoading = false
+    @Published private(set) var remoteError: String?
+    @Published private(set) var remoteHasMore = false
+    @Published private(set) var remoteRevision = UUID()
+    private var remotePage = 0
+    private var remoteGeneration = 0
+    var artworkPath: String? {
+        guard let source = remoteSource, let cover = source.coverID else { return songs.first?.id }
+        return RemoteMediaIdentity(serverID: source.serverID, songID: source.albumID, coverID: cover).value
+    }
     @Published var query: String = ""
+    @Published var searchScope: SearchContentScope = .songs { didSet { if searchScope != oldValue { recompute() } } }
+    @Published var searchSort: SearchResultSort = .relevance { didSet { if searchSort != oldValue { applySearchResults() } } }
+    @Published private(set) var lyricMatches: [String: LyricSearchMatch] = [:]
+    @Published private(set) var isSearchingLyrics = false
     @Published private(set) var songs: [FileInfo] = []
     @Published private(set) var filtered: [FileInfo] = []
     @Published private(set) var metadata: AlbumMetadataSummary = .empty
@@ -1797,20 +2268,44 @@ final class AlbumViewModel: ScreenViewModel {
     private var cancellables: Set<AnyCancellable> = []
     private var metadataTask: Task<Void, Never>?
     private var metadataGeneration: Int = 0
+    private let lyricIndex: CollectionLyricsSearchIndex
+    private var searchTask: Task<Void, Never>?
+    private var searchGeneration = 0
 
     init(
         name: String,
         artistName: String? = nil,
         libraryStore: LibraryStore,
         playbackService: PlaybackService,
-        playMediaUseCase: PlayMediaUseCase = PlayMediaUseCase()
+        playMediaUseCase: PlayMediaUseCase = PlayMediaUseCase(),
+        remoteSource: RemoteAlbumSource? = nil,
+        lyricsRepository: LyricsRepository? = nil,
+        includingServerID: UUID? = nil
     ) {
+        self.includingServerID = includingServerID
         self.name = name
         self.artistName = artistName
+        self.remoteSource = remoteSource
         self.libraryStore = libraryStore
         self.playbackService = playbackService
         self.playMediaUseCase = playMediaUseCase
+        self.lyricIndex = CollectionLyricsSearchIndex(repository: lyricsRepository)
         super.init()
+        $query
+            .map(\.medioSearchNormalized)
+            .removeDuplicates()
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recompute() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recompute() }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioLyricsAvailabilityDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                self.lyricIndex.invalidate(path: notification.userInfo?["path"] as? String)
+                self.recompute()
+            }.store(in: &cancellables)
+        if remoteSource != nil { return }
         libraryStore.$albums
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.load() }
@@ -1819,23 +2314,32 @@ final class AlbumViewModel: ScreenViewModel {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.load() }
             .store(in: &cancellables)
-        $query
-            .map(\.medioSearchNormalized)
-            .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(300), scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in self?.recompute() }
-            .store(in: &cancellables)
         load()
     }
 
     deinit {
         metadataTask?.cancel()
+        searchTask?.cancel()
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
     }
 
+    private var unifiedRemoteSongs: [FileInfo] = []
+    func loadUnified() async {
+        guard !isRemote else { return }
+        remoteLoading = true
+        defer { remoteLoading = false }
+        do {
+            let remote = try await UnifiedCollectionLoader.songs(artist: artistName, album: name, includingServerID: includingServerID)
+            try Task.checkCancellation()
+            unifiedRemoteSongs = remote
+            load()
+        } catch is CancellationError { } catch { errorMessage = error.localizedDescription }
+    }
+
     func load() {
-        let nextSongs = AlbumTrackOrdering.sorted(albumSongs())
+        guard !isRemote else { return }
+        let nextSongs = AlbumTrackOrdering.sorted(MusicIdentity.uniqueSongs((ExternalSourceStore.shared.useDeviceLibrary ? albumSongs() : []) + unifiedRemoteSongs))
         let nextSongCountInAlbumFolders = songCountInAlbumFolders(for: nextSongs)
         guard nextSongs != songs || metadata.songCountInAlbumFolders != nextSongCountInAlbumFolders else {
             recompute()
@@ -1852,25 +2356,128 @@ final class AlbumViewModel: ScreenViewModel {
     }
 
     func recompute() {
+        lyricIndex.cancel()
         let q = query.medioSearchNormalized
-        filtered = songs.filter { SearchMatch.file($0, query: q) }
+        lyricMatches = [:]
+        isSearchingLyrics = searchScope == .lyrics
+        applySearchResults()
+        guard isSearchingLyrics else { return }
+        lyricIndex.search(query: q, songs: songs) { [weak self] matches in
+            guard let self, self.searchScope == .lyrics, self.query.medioSearchNormalized == q else { return }
+            self.lyricMatches = matches
+            self.isSearchingLyrics = false
+            self.applySearchResults()
+        }
+    }
+
+    private func applySearchResults() {
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        searchTask?.cancel()
+        let q = query.medioSearchNormalized
+        let scope = searchScope
+        let sort = searchSort
+        let plan = SmartLibrarySearch.shared.plan(q)
+        let currentSongs = songs
+        let matches = lyricMatches.filter { $0.value.query == q }
+        let operation: @Sendable () -> [FileInfo] = {
+            let result = currentSongs.filter { song in
+                scope == .lyrics ? matches[song.id] != nil : SearchMatch.file(song, plan: plan)
+            }
+            // An unfiltered album keeps its track/disc sequence.
+            if sort == .relevance && q.isEmpty { return result }
+            return SearchResultOrdering.songs(result, query: scope == .lyrics ? q : plan.text, sort: sort, matches: matches)
+        }
+        if currentSongs.count < 200 {
+            filtered = operation()
+        } else {
+            searchTask = Task { [weak self] in
+                let result = await cancellableBackgroundWork(priority: .userInitiated) { operation() }
+                guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
+                self.filtered = result
+                self.searchTask = nil
+            }
+        }
+    }
+
+    func songMatchReason(_ song: FileInfo) -> String? {
+        guard !query.medioSearchNormalized.isEmpty else { return nil }
+        if searchScope == .lyrics, lyricMatches[song.id] != nil { return String(localized: "Lyrics") }
+        let text = SmartLibrarySearch.shared.plan(query.medioSearchNormalized).text
+        guard !text.isEmpty, SearchResultOrdering.score(song.displayName, query: text) == 0 else { return nil }
+        if let artist = song.author, SearchResultOrdering.score(artist, query: text) > 0 { return String(localized: "Artist") + ": " + artist }
+        if let album = song.album, SearchResultOrdering.score(album, query: text) > 0 { return String(localized: "Album") + ": " + album }
+        if let genre = song.genre, SearchResultOrdering.score(genre, query: text) > 0 { return String(localized: "Genre") + ": " + genre }
+        if let year = song.year, year.contains(text) { return String(localized: "Year") + ": " + year }
+        let country = ArtistCountryStore.shared.searchText(for: song.author)
+        if country.medioSearchNormalized.contains(text) { return String(localized: "Country") + ": " + country }
+        return String(localized: "Song Metadata")
     }
 
     func play(_ song: FileInfo) async {
+        guard filtered.contains(where: { $0.id == song.id }) else { return }
+        if isRemote {
+            guard let index = filtered.firstIndex(where: { $0.id == song.id }) else { return }
+            let queue = filtered.map { MediaItem(id: $0.id, title: $0.displayName, artist: $0.author, album: $0.album,
+                genre: $0.genre, year: $0.year, isVideo: false, durationMs: $0.durationMs) }
+            if let audio = playbackService as? AudioPlaybackService { await audio.setQueue(queue, startAt: index, autoMixCollectionID: nil) }
+            else { await playbackService.setQueue(queue, startAt: index) }
+            await playbackService.play()
+            return
+        }
         await playMediaUseCase.execute(
             selected: song,
-            context: artistName == nil ? .album(name: name) : .explicit(files: songs),
+            context: .explicit(files: filtered),
             libraryStore: libraryStore,
-            playbackService: playbackService
+            playbackService: playbackService,
+            autoMixCollectionID: SavedCollection.album(name, artist: artistName).id
         )
     }
 
-    private func albumSongs() -> [FileInfo] {
-        if let artistName {
-            let artistSongs = libraryStore.artists.first(where: { $0.name == artistName })?.songs ?? []
-            return artistSongs.filter { (($0.album?.nilIfEmpty) ?? "Unknown Album") == name }
+    func reloadRemote() async {
+        guard isRemote else { return }
+        remoteGeneration += 1; remotePage = 0; remoteHasMore = false
+        songs = []; filtered = []; remoteError = nil
+        await appendRemote(generation: remoteGeneration)
+    }
+    func loadMoreRemote() async {
+        guard isRemote, remoteHasMore, !remoteLoading else { return }
+        await appendRemote(generation: remoteGeneration)
+    }
+    private func appendRemote(generation: Int) async {
+        guard let source = remoteSource else { return }
+        remoteLoading = true; remoteError = nil
+        defer { if generation == remoteGeneration { remoteLoading = false; remoteRevision = UUID() } }
+        do {
+            let connection = try ExternalSourceStore.shared.connection(source.serverID)
+            let result = try await OpenSubsonicClient.shared.page(connection: connection, kind: .songs, query: "", page: remotePage, albumID: source.albumID)
+            guard !Task.isCancelled, generation == remoteGeneration else { return }
+            let seen = Set(songs.map(\.id))
+            let additions = result.items.map { $0.collectionFileInfo(serverID: source.serverID) }.filter { !seen.contains($0.id) }
+            songs = AlbumTrackOrdering.sorted(songs + additions)
+            remoteHasMore = result.hasNext && !additions.isEmpty
+            remotePage += 1
+            let first = songs.first
+            metadata = AlbumMetadataSummary(songCountInAlbumFolders: songs.count, totalTracks: String(songs.count),
+                genre: first?.genre ?? "NA", discNumbers: "NA", lyricsIncluded: "N", credits: "",
+                subtitleArtist: first?.author ?? artistName ?? "Unknown Artist", subtitleYear: first?.year ?? "NA")
+            recompute()
+        } catch is CancellationError {} catch {
+            guard !Task.isCancelled, generation == remoteGeneration else { return }
+            remoteError = error.localizedDescription; remoteHasMore = false
         }
-        return libraryStore.albums.first(where: { $0.name == name })?.songs ?? []
+    }
+
+    private func albumSongs() -> [FileInfo] {
+        let indexed = libraryStore.albums.filter { MusicIdentity.normalized($0.name) == MusicIdentity.normalized(name) }.flatMap(\.songs)
+        let candidates = indexed.isEmpty ? libraryStore.librarySongs : indexed
+        return candidates.filter { song in
+            MusicIdentity.normalized(song.album ?? "Unknown Album") == MusicIdentity.normalized(name)
+                && (artistName.map { expected in
+                    MusicIdentity.normalized(song.albumArtist ?? song.author ?? "") == MusicIdentity.normalized(expected)
+                        || BuildLibraryIndexUseCase.splitArtistNames(song.author ?? "").contains { MusicIdentity.normalized($0) == MusicIdentity.normalized(expected) }
+                } ?? true)
+        }
     }
 
     private func loadMetadata() {
@@ -1899,10 +2506,53 @@ final class AlbumViewModel: ScreenViewModel {
     }
 }
 
+enum ArtistDiscographyEntry: Identifiable {
+    case local(ShadowAlbum)
+    case remote(serverID: UUID, item: RemoteCatalogItem)
+    var id: String {
+        switch self { case .local(let album): "local/" + album.id
+        case .remote(let serverID, let item): serverID.uuidString + "/album/" + item.id }
+    }
+    var title: String {
+        switch self { case .local(let album): album.name; case .remote(_, let item): item.title }
+    }
+    var artworkPath: String? {
+        switch self { case .local(let album): album.songs.first?.id
+        case .remote(let serverID, let item): item.collectionFileInfo(serverID: serverID).id }
+    }
+    var year: String? {
+        switch self { case .local(let album): album.releaseYear; case .remote(_, let item): item.year.map(String.init) }
+    }
+}
+
 @MainActor
 final class ArtistViewModel: ScreenViewModel {
     let name: String
+    private let includingServerID: UUID?
+    let remoteSource: RemoteArtistSource?
+    var isRemote: Bool { remoteSource != nil }
+    @Published private(set) var remoteLoading = false
+    @Published private(set) var remoteError: String?
+    @Published private(set) var remoteHasMoreAlbums = false
+    @Published private(set) var remoteHasMoreSongs = false
+    @Published private(set) var remoteAlbums: [RemoteCatalogItem] = []
+    @Published private(set) var remoteRevision = UUID()
+    private var remoteAlbumPage = 0
+    private var remoteSongPage = 0
+    private var remoteGeneration = 0
+    var discography: [ArtistDiscographyEntry] {
+        guard searchScope == .all || searchScope == .albums else { return [] }
+        if let source = remoteSource {
+            return visibleRemoteAlbums.map { .remote(serverID: source.serverID, item: $0) }
+        }
+        return filteredAlbums.map(ArtistDiscographyEntry.local)
+    }
+    @Published private(set) var visibleRemoteAlbums: [RemoteCatalogItem] = []
     @Published var query: String = ""
+    @Published var searchScope: SearchContentScope = .all { didSet { if searchScope != oldValue { recompute() } } }
+    @Published var searchSort: SearchResultSort = .relevance { didSet { if searchSort != oldValue { applySearchResults() } } }
+    @Published private(set) var lyricMatches: [String: LyricSearchMatch] = [:]
+    @Published private(set) var isSearchingLyrics = false
     @Published private(set) var songs: [FileInfo] = []
     @Published private(set) var filtered: [FileInfo] = []
     @Published private(set) var mostPlayedSongs: [FileInfo] = []
@@ -1921,7 +2571,10 @@ final class ArtistViewModel: ScreenViewModel {
     private var artistImageTask: Task<Void, Never>?
     private var listeningHistoryTask: Task<Void, Never>?
     private var listenedMsBySongID: [String: Int] = [:]
-    private static let mostPlayedSongLimit = 5
+    nonisolated private static let mostPlayedSongLimit = 5
+    private let lyricIndex: CollectionLyricsSearchIndex
+    private var searchTask: Task<Void, Never>?
+    private var searchGeneration = 0
 
     init(
         name: String,
@@ -1931,12 +2584,18 @@ final class ArtistViewModel: ScreenViewModel {
         listeningHistoryRepository: ListeningHistoryRepository = SQLiteListeningHistoryRepository(),
         artistProfileRepository: ArtistProfileRepository = UserDefaultsArtistProfileRepository.shared,
         onlineArtistImageRepository: OnlineArtistImageRepository = WikimediaPublicDomainArtistImageRepository.shared,
-        playMediaUseCase: PlayMediaUseCase = PlayMediaUseCase()
+        playMediaUseCase: PlayMediaUseCase = PlayMediaUseCase(),
+        remoteSource: RemoteArtistSource? = nil,
+        lyricsRepository: LyricsRepository? = nil,
+        includingServerID: UUID? = nil
     ) {
+        self.includingServerID = includingServerID
         self.name = name
+        self.remoteSource = remoteSource
         self.libraryStore = libraryStore
         self.playbackService = playbackService
         self.playMediaUseCase = playMediaUseCase
+        self.lyricIndex = CollectionLyricsSearchIndex(repository: lyricsRepository)
         self.listeningHistoryRepository = listeningHistoryRepository
         self.settingsStore = settingsStore
         self.artistImageLoader = ArtistProfileImageLoader(
@@ -1944,25 +2603,31 @@ final class ArtistViewModel: ScreenViewModel {
             onlineRepository: onlineArtistImageRepository
         )
         super.init()
+        $query
+            .map(\.medioSearchNormalized)
+            .removeDuplicates()
+            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(450), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recompute() }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioSmartSearchDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.recompute() }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .medioLyricsAvailabilityDidChange).receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                self.lyricIndex.invalidate(path: notification.userInfo?["path"] as? String)
+                self.recompute()
+            }.store(in: &cancellables)
+        if remoteSource != nil { loadArtistImage(); return }
         libraryStore.$artists
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.load() }
             .store(in: &cancellables)
-        $query
-            .map(\.medioSearchNormalized)
-            .removeDuplicates()
-            .debounce(for: DispatchQueue.SchedulerTimeType.Stride.milliseconds(300), scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in self?.recompute() }
-            .store(in: &cancellables)
         settingsStore?.$appCanConnectToInternet
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] isEnabled in
-                if isEnabled {
-                    self?.loadArtistImage()
-                } else {
-                    self?.artistImageTask?.cancel()
-                }
+            .sink { [weak self] _ in
+                // Turning networking off must still load an already saved portrait.
+                self?.loadArtistImage()
             }
             .store(in: &cancellables)
         settingsStore?.$showUnknownAlbums
@@ -1991,13 +2656,29 @@ final class ArtistViewModel: ScreenViewModel {
 
     deinit {
         artistImageTask?.cancel()
+        searchTask?.cancel()
         listeningHistoryTask?.cancel()
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
     }
 
+    private var unifiedRemoteSongs: [FileInfo] = []
+    func loadUnified() async {
+        guard !isRemote else { return }
+        remoteLoading = true
+        defer { remoteLoading = false }
+        do {
+            let remote = try await UnifiedCollectionLoader.songs(artist: name, album: nil, includingServerID: includingServerID)
+            try Task.checkCancellation()
+            unifiedRemoteSongs = remote
+            load()
+        } catch is CancellationError { } catch { errorMessage = error.localizedDescription }
+    }
+
     func load() {
-        let nextSongs = libraryStore.artists.first(where: { $0.name == name })?.songs ?? []
+        guard !isRemote else { return }
+        let local = ExternalSourceStore.shared.useDeviceLibrary ? (libraryStore.artists.first(where: { MusicIdentity.normalized($0.name) == MusicIdentity.normalized(name) })?.songs ?? []) : []
+        let nextSongs = MusicIdentity.uniqueSongs(local + unifiedRemoteSongs)
         let nextAlbums = Self.groupAlbums(from: nextSongs)
             .sorted { album1, album2 in
                 let year1 = album1.songs.compactMap(\.year).first ?? ""
@@ -2015,19 +2696,107 @@ final class ArtistViewModel: ScreenViewModel {
     }
 
     func recompute() {
+        lyricIndex.cancel()
         let q = query.medioSearchNormalized
-        filtered = songs.filter { SearchMatch.file($0, query: q) }
-        mostPlayedSongs = Self.mostPlayedSongs(
-            from: songs,
-            listenedMsBySongID: listenedMsBySongID
-        )
-        filteredMostPlayedSongs = mostPlayedSongs.filter { SearchMatch.file($0, query: q) }
-        filteredAlbums = albums.filter { album in
-            let shouldShowUnknown = settingsStore.map { shouldShowUnknownAlbum(album, settingsStore: $0) } ?? true
-            guard shouldShowUnknown else { return false }
-            guard !q.isEmpty else { return true }
-            return album.name.lowercased().contains(q) || album.songs.contains { SearchMatch.file($0, query: q) }
+        lyricMatches = [:]
+        let includeLyricContent = searchScope == .lyrics || (searchScope == .all && !q.isEmpty && SmartLibrarySearch.shared.plan(q).filters.isEmpty)
+        isSearchingLyrics = includeLyricContent
+        applySearchResults()
+        guard includeLyricContent else { return }
+        let scope = searchScope
+        lyricIndex.search(query: q, songs: songs) { [weak self] matches in
+            guard let self, self.searchScope == scope, self.query.medioSearchNormalized == q else { return }
+            self.lyricMatches = matches
+            self.isSearchingLyrics = false
+            self.applySearchResults()
         }
+    }
+
+    private func applySearchResults() {
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        searchTask?.cancel()
+        let q = query.medioSearchNormalized
+        let scope = searchScope
+        let sort = searchSort
+        let plan = SmartLibrarySearch.shared.plan(q)
+        let currentSongs = songs
+        let currentAlbums = albums
+        let currentRemoteAlbums = remoteAlbums
+        let serverID = remoteSource?.serverID
+        let matches = lyricMatches.filter { $0.value.query == q }
+        let history = listenedMsBySongID
+        let showUnknownAlbums = settingsStore?.showUnknownAlbums ?? true
+        let operation: @Sendable () -> ([FileInfo], [ShadowAlbum], [RemoteCatalogItem], [FileInfo]) = {
+            let metadataSongs = currentSongs.filter { SearchMatch.file($0, plan: plan) }
+            let results: [FileInfo]
+            switch scope {
+            case .lyrics: results = currentSongs.filter { matches[$0.id] != nil }
+            case .all: results = currentSongs.filter { SearchMatch.file($0, plan: plan) || matches[$0.id] != nil }
+            case .songs: results = metadataSongs
+            case .albums, .artists: results = []
+            }
+            let visibleSongs = sort == .relevance && q.isEmpty ? results : SearchResultOrdering.songs(results, query: scope == .lyrics ? q : plan.text, sort: sort, matches: matches)
+            var visibleAlbums: [ShadowAlbum] = []
+            var remoteAlbums: [RemoteCatalogItem] = []
+            if scope == .all || scope == .albums {
+                visibleAlbums = currentAlbums.filter { (showUnknownAlbums || !isUnknownAlbumName($0.name)) && SearchMatch.album($0, plan: plan) }
+                let matchingAlbumNames = Set(metadataSongs.compactMap { $0.album?.medioSearchNormalized })
+                remoteAlbums = currentRemoteAlbums.filter { item in
+                    guard showUnknownAlbums || !isUnknownAlbumName(item.title) else { return false }
+                    if q.isEmpty { return true }
+                    if matchingAlbumNames.contains(item.title.medioSearchNormalized) { return true }
+                    guard let serverID else { return false }
+                    return SearchMatch.file(item.collectionFileInfo(serverID: serverID), plan: plan)
+                }
+                if sort == .title || !q.isEmpty {
+                    visibleAlbums = SearchResultOrdering.collections(visibleAlbums, query: plan.text, sort: sort, name: { $0.name }, songs: { $0.songs })
+                    remoteAlbums = SearchResultOrdering.collections(remoteAlbums, query: plan.text, sort: sort, name: { $0.title }, songs: { _ in [] })
+                }
+            }
+            let mostPlayed = Self.mostPlayedSongs(from: currentSongs, listenedMsBySongID: history)
+            return (visibleSongs, visibleAlbums, remoteAlbums, mostPlayed)
+        }
+        let apply: @MainActor (([FileInfo], [ShadowAlbum], [RemoteCatalogItem], [FileInfo])) -> Void = { [weak self] result in
+            guard let self, self.searchGeneration == generation else { return }
+            self.filtered = result.0
+            self.filteredAlbums = result.1
+            self.visibleRemoteAlbums = result.2
+            self.mostPlayedSongs = result.3
+            // Keep Top Songs a browsing section; search results appear once below it.
+            self.filteredMostPlayedSongs = q.isEmpty && (scope == .all || scope == .songs) ? result.3 : []
+        }
+        if currentSongs.count + currentAlbums.count + currentRemoteAlbums.count < 200 {
+            apply(operation())
+        } else {
+            searchTask = Task { [weak self] in
+                let result = await cancellableBackgroundWork(priority: .userInitiated) { operation() }
+                guard !Task.isCancelled, let self, self.searchGeneration == generation else { return }
+                apply(result)
+                self.searchTask = nil
+            }
+        }
+    }
+
+    func songMatchReason(_ song: FileInfo) -> String? {
+        let q = query.medioSearchNormalized
+        guard !q.isEmpty else { return nil }
+        let text = SmartLibrarySearch.shared.plan(q).text
+        if searchScope == .lyrics || (lyricMatches[song.id] != nil && !SearchMatch.file(song, plan: SmartLibrarySearch.shared.plan(q))) { return String(localized: "Lyrics") }
+        guard !text.isEmpty, SearchResultOrdering.score(song.displayName, query: text) == 0 else { return nil }
+        if let artist = song.author, SearchResultOrdering.score(artist, query: text) > 0 { return String(localized: "Artist") + ": " + artist }
+        if let album = song.album, SearchResultOrdering.score(album, query: text) > 0 { return String(localized: "Album") + ": " + album }
+        if let genre = song.genre, SearchResultOrdering.score(genre, query: text) > 0 { return String(localized: "Genre") + ": " + genre }
+        if let year = song.year, year.contains(text) { return String(localized: "Year") + ": " + year }
+        let country = ArtistCountryStore.shared.searchText(for: song.author)
+        if country.medioSearchNormalized.contains(text) { return String(localized: "Country") + ": " + country }
+        return String(localized: "Song Metadata")
+    }
+
+    func albumMatchReason(_ album: ShadowAlbum) -> String? {
+        let q = query.medioSearchNormalized
+        let text = SmartLibrarySearch.shared.plan(q).text
+        return !q.isEmpty && SearchResultOrdering.score(album.name, query: text) == 0 ? String(localized: "Includes matching songs") : nil
     }
 
     func refreshListeningHistory() async {
@@ -2036,7 +2805,7 @@ final class ArtistViewModel: ScreenViewModel {
             sessions = try await listeningHistoryRepository.loadSessions()
         } catch {
             errorMessage = "Listening history could not be loaded."
-            AppLog.persistence.error("Listening history could not be loaded: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Listening history could not be loaded: \(error.localizedDescription, privacy: .private)")
             return
         }
         guard !Task.isCancelled else { return }
@@ -2048,12 +2817,73 @@ final class ArtistViewModel: ScreenViewModel {
     }
 
     func play(_ song: FileInfo) async {
+        guard searchScope == .all || searchScope == .songs || searchScope == .lyrics,
+              filtered.contains(where: { $0.id == song.id }) else { return }
+        if isRemote {
+            guard let index = filtered.firstIndex(where: { $0.id == song.id }) else { return }
+            let queue = filtered.map { MediaItem(id: $0.id, title: $0.displayName, artist: $0.author, album: $0.album,
+                genre: $0.genre, year: $0.year, isVideo: false, durationMs: $0.durationMs) }
+            if let audio = playbackService as? AudioPlaybackService { await audio.setQueue(queue, startAt: index, autoMixCollectionID: nil) }
+            else { await playbackService.setQueue(queue, startAt: index) }
+            await playbackService.play()
+            return
+        }
         await playMediaUseCase.execute(
             selected: song,
-            context: .artist(name: name),
+            context: .explicit(files: filtered),
             libraryStore: libraryStore,
-            playbackService: playbackService
+            playbackService: playbackService,
+            autoMixCollectionID: SavedCollection.artist(name).id
         )
+    }
+
+    func reloadRemote() async {
+        guard isRemote else { return }
+        remoteGeneration += 1; remoteAlbumPage = 0; remoteSongPage = 0
+        songs = []; filtered = []; remoteAlbums = []; visibleRemoteAlbums = []
+        remoteHasMoreAlbums = false; remoteHasMoreSongs = false; remoteError = nil
+        await loadRemoteBatch(albums: true, songs: true, generation: remoteGeneration)
+    }
+    func loadMoreRemoteAlbums() async {
+        guard remoteHasMoreAlbums, !remoteLoading else { return }
+        await loadRemoteBatch(albums: true, songs: false, generation: remoteGeneration)
+    }
+    func loadMoreRemoteSongs() async {
+        guard remoteHasMoreSongs, !remoteLoading else { return }
+        await loadRemoteBatch(albums: false, songs: true, generation: remoteGeneration)
+    }
+    private func loadRemoteBatch(albums loadAlbums: Bool, songs loadSongs: Bool, generation: Int) async {
+        guard let source = remoteSource else { return }
+        remoteLoading = true; remoteError = nil
+        defer { if generation == remoteGeneration { remoteLoading = false; remoteRevision = UUID() } }
+        do {
+            let connection = try ExternalSourceStore.shared.connection(source.serverID)
+            if loadAlbums {
+                let result = try await OpenSubsonicClient.shared.page(connection: connection, kind: .albums, query: "", page: remoteAlbumPage, artistID: source.artistID)
+                guard !Task.isCancelled, generation == remoteGeneration else { return }
+                let seen = Set(remoteAlbums.map(\.id))
+                let additions = result.items.filter { !seen.contains($0.id) }
+                remoteAlbums.append(contentsOf: additions)
+                remoteHasMoreAlbums = result.hasNext && !additions.isEmpty
+                remoteAlbumPage += 1
+            }
+            if loadSongs {
+                let result = try await OpenSubsonicClient.shared.artistSongs(connection: connection, artistID: source.artistID, query: "", page: remoteSongPage)
+                guard !Task.isCancelled, generation == remoteGeneration else { return }
+                let seen = Set(songs.map(\.id))
+                let additions = result.items.map { $0.collectionFileInfo(serverID: source.serverID) }.filter { !seen.contains($0.id) }
+                songs.append(contentsOf: additions)
+                remoteHasMoreSongs = result.hasNext && !additions.isEmpty
+                remoteSongPage += 1
+            }
+            recompute()
+            loadArtistImage()
+        } catch is CancellationError {} catch {
+            guard !Task.isCancelled, generation == remoteGeneration else { return }
+            remoteError = error.localizedDescription
+            remoteHasMoreAlbums = false; remoteHasMoreSongs = false
+            recompute()
+        }
     }
 
     private func loadArtistImage() {
@@ -2080,7 +2910,7 @@ final class ArtistViewModel: ScreenViewModel {
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
-    private static func mostPlayedSongs(
+    nonisolated private static func mostPlayedSongs(
         from songs: [FileInfo],
         listenedMsBySongID: [String: Int]
     ) -> [FileInfo] {

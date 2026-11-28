@@ -41,13 +41,13 @@ extension String {
         AppFileRoot.contains(self)
     }
 
-    /// Returns an absolute-looking path rooted at the app's private sandbox.
-    /// For example, `<sandbox>/Documents/Music` is displayed as `/Documents/Music`.
+    /// Documents is the visible file-browser root, independent of its device path.
+    /// For example, `<sandbox>/Documents/Music` is displayed as `root/Music`.
     var sandboxRelativeDisplayPath: String {
-        let sandboxRoot = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL.path
+        guard let root = AppFileRoot.documentsPath else { return "root/" }
         let standardizedPath = URL(fileURLWithPath: self).standardizedFileURL.path
-        if standardizedPath == sandboxRoot { return "/" }
-        guard standardizedPath.hasPrefix(sandboxRoot + "/") else { return "/" }
-        return "/" + standardizedPath.dropFirst(sandboxRoot.count + 1)
+        if standardizedPath == root { return "root/" }
+        if standardizedPath.hasPrefix(root + "/") { return "root/" + standardizedPath.dropFirst(root.count + 1) }
+        return "root/"
     }
 }

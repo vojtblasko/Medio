@@ -1,5 +1,10 @@
 import SwiftUI
 
+struct LibraryUpdatingPreferenceKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
+}
+
 struct RootPageTitle: View {
     @Environment(\.medioUsesCompactRootChrome) private var usesCompactChrome
     let title: LocalizedStringKey

@@ -29,7 +29,7 @@ final class UserDefaultsLyricsFileAssociationRepository: LyricsFileAssociationRe
                 try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
                 resolvedFileURL = storageURL
             } catch {
-                AppLog.persistence.error("Lyrics association storage could not be prepared: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Lyrics association storage could not be prepared: \(error.localizedDescription, privacy: .private)")
                 resolvedFileURL = nil
             }
         } else {
@@ -39,7 +39,7 @@ final class UserDefaultsLyricsFileAssociationRepository: LyricsFileAssociationRe
                 try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
                 resolvedFileURL = directory.appendingPathComponent("lyrics-associations.v1.json", isDirectory: false)
             } catch {
-                AppLog.persistence.error("Lyrics association storage could not be prepared: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Lyrics association storage could not be prepared: \(error.localizedDescription, privacy: .private)")
                 resolvedFileURL = nil
             }
         }
@@ -67,7 +67,7 @@ final class UserDefaultsLyricsFileAssociationRepository: LyricsFileAssociationRe
                     do {
                         try persistLocked(associations)
                     } catch {
-                        AppLog.persistence.error("Lyrics association migration could not be saved: \(error.localizedDescription, privacy: .public)")
+                        AppLog.persistence.error("Lyrics association migration could not be saved: \(error.localizedDescription, privacy: .private)")
                     }
                 }
                 return resolvedPath
@@ -87,6 +87,9 @@ final class UserDefaultsLyricsFileAssociationRepository: LyricsFileAssociationRe
             }
             try persistLocked(associations)
         }
+        await MainActor.run {
+            NotificationCenter.default.post(name: .medioLyricsAvailabilityDidChange, object: nil, userInfo: ["path": path])
+        }
     }
 
     func removeAssociatedLyricsFile(forMediaPath path: String) async throws {
@@ -96,6 +99,9 @@ final class UserDefaultsLyricsFileAssociationRepository: LyricsFileAssociationRe
                 associations.removeValue(forKey: key)
             }
             try persistLocked(associations)
+        }
+        await MainActor.run {
+            NotificationCenter.default.post(name: .medioLyricsAvailabilityDidChange, object: nil, userInfo: ["path": path])
         }
     }
 }
@@ -119,11 +125,11 @@ private extension UserDefaultsLyricsFileAssociationRepository {
                 cache = decoded
                 return decoded
             } catch {
-                AppLog.persistence.error("Lyrics associations were corrupt and will be rebuilt: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Lyrics associations were corrupt and will be rebuilt: \(error.localizedDescription, privacy: .private)")
                 do {
                     try fileManager.removeItem(at: fileURL)
                 } catch {
-                    AppLog.persistence.error("Corrupt lyrics associations could not be removed: \(error.localizedDescription, privacy: .public)")
+                    AppLog.persistence.error("Corrupt lyrics associations could not be removed: \(error.localizedDescription, privacy: .private)")
                 }
             }
         }
@@ -153,6 +159,12 @@ private extension UserDefaultsLyricsFileAssociationRepository {
     }
 
     func mediaLookupKeys(for path: String) -> [String] {
+        if let identity = RemoteMediaIdentity(path) {
+            // Older builds incorrectly treated this opaque ID as a local file path.
+            return [identity.lyricsIdentity, identity.value, path, standardizePath(path)].reduce(into: []) { keys, key in
+                if !keys.contains(key) { keys.append(key) }
+            }
+        }
         var keys: [String] = []
         let encoded = encodeMediaPath(path)
         let standardized = standardizePath(path)
@@ -185,7 +197,8 @@ private extension UserDefaultsLyricsFileAssociationRepository {
     }
 
     func encodeMediaPath(_ path: String) -> String {
-        standardizePath(path)
+        if let identity = RemoteMediaIdentity(path) { return identity.lyricsIdentity }
+        return standardizePath(path)
     }
 
     func encodeLyricsPath(_ path: String) -> String {

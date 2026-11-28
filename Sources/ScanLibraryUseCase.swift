@@ -13,6 +13,7 @@ struct LibraryScanProgress: Equatable, Sendable {
     let totalItemCount: Int?
 
     var fractionCompleted: Double? {
+        if phase == .finishing { return 1 }
         guard let totalItemCount else { return nil }
         guard totalItemCount > 0 else { return completedItemCount > 0 ? 1 : 0 }
         return min(max(Double(completedItemCount) / Double(totalItemCount), 0), 1)
@@ -20,6 +21,14 @@ struct LibraryScanProgress: Equatable, Sendable {
 }
 
 typealias LibraryScanProgressHandler = @MainActor @Sendable (LibraryScanProgress) async -> Void
+
+enum LibraryScanError: LocalizedError {
+    case unreadableItems
+
+    var errorDescription: String? {
+        String(localized: "Some library files could not be read. Try updating the library again.")
+    }
+}
 
 protocol MediaLibraryDataSource: Sendable {
     func loadCachedItems() -> [FileInfo]?

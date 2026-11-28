@@ -213,7 +213,7 @@ actor SQLiteListeningHistoryRepository: ListeningHistoryRepository {
             do {
                 try fileManager.removeItem(at: legacyFileURL)
             } catch {
-                AppLog.persistence.error("Listening-history migration succeeded, but the legacy file could not be removed: \(error.localizedDescription, privacy: .public)")
+                AppLog.persistence.error("Listening-history migration succeeded, but the legacy file could not be removed: \(error.localizedDescription, privacy: .private)")
             }
             return
         }
@@ -255,7 +255,7 @@ actor SQLiteListeningHistoryRepository: ListeningHistoryRepository {
         do {
             try execute("ROLLBACK;", in: database)
         } catch {
-            AppLog.persistence.error("Listening-history transaction rollback failed: \(error.localizedDescription, privacy: .public)")
+            AppLog.persistence.error("Listening-history transaction rollback failed: \(error.localizedDescription, privacy: .private)")
         }
     }
 

@@ -6,7 +6,7 @@ enum FileMetadataReader {
     static let audioExtensions: Set<String> = ["mp3", "m4a", "m4p", "m4b", "aac", "wav", "wave", "aiff", "aif", "caf", "flac", "ogg", "oga", "opus", "alac", "amr", "wma", "m3p"]
     static let videoExtensions: Set<String> = [
         "mp4", "m4v", "mov", "qt",
-        "mkv", "webm", "avi", "wmv", "asf",
+        "mkv", "webm", "avi", "wmv", "asf", "flv",
         "vob", "mpeg", "mpg", "mpe", "mpv", "m2v",
         "3gp", "3g2", "ts", "mts", "m2ts", "ogv", "divx"
     ]
@@ -20,6 +20,7 @@ enum FileMetadataReader {
         .typeIdentifierKey,
         .localizedTypeDescriptionKey,
     ]
+    private static let unusedMetadataKeys = ["artwork", "apic", "covr", "picture", "lyrics", "uslt", "sylt", "stem"]
 
     static func isSupportedMediaFile(url: URL, typeIdentifier: String?) -> Bool {
         let ext = url.pathExtension.lowercased()
@@ -67,6 +68,13 @@ enum FileMetadataReader {
     }
 
     static func fileInfo(for url: URL, resourceValues: URLResourceValues? = nil) async -> FileInfo {
+        if let saved = RemoteDownloadMetadata.shared.record(url.path) {
+            var info = saved.song.collectionFileInfo(serverID: saved.serverID, localPath: url.path)
+            let values = try? url.resourceValues(forKeys: resourceKeys)
+            info.fileSizeBytes = values?.fileSize ?? info.fileSizeBytes
+            info.fileModificationDate = values?.contentModificationDate ?? info.fileModificationDate
+            return info
+        }
         let values = resourceValues ?? (try? url.resourceValues(forKeys: resourceKeys))
 
         var title: String?
@@ -80,16 +88,34 @@ enum FileMetadataReader {
         var discNumber: String?
         var contentCreationDate: Date?
         var durationMs: Int?
+        var musicDetails: [String: String] = [:]
+        var isAudioOnly: Bool?
+        var stems: StemsContainer?
 
         do {
             let asset = AVURLAsset(url: url)
+            if ["mp4", "m4a", "m4v", "mov"].contains(url.pathExtension.lowercased()) {
+                let audio = try await asset.loadTracks(withMediaType: .audio)
+                let video = try await asset.loadTracks(withMediaType: .video)
+                isAudioOnly = !audio.isEmpty && video.isEmpty
+                if audio.count == 5 && video.isEmpty { stems = try? await StemsFile.inspect(url: url) }
+            }
             let metadata = try await asset.load(.metadata)
             let commonMetadata = try await asset.load(.commonMetadata)
-            for item in metadata + commonMetadata {
+            let id3Metadata = (try? await asset.loadMetadata(for: .id3Metadata)) ?? []
+            for item in metadata + commonMetadata + id3Metadata {
+                guard !Task.isCancelled else { break }
                 let rawKey = metadataKey(for: item)
                 let key = rawKey.lowercased()
                 let identifier = item.identifier?.rawValue.lowercased() ?? ""
+                // Artwork and lyrics are loaded on demand elsewhere. Decoding
+                // their potentially large payloads adds no library metadata.
+                if keyMatches(key, anyOf: unusedMetadataKeys) || keyMatches(identifier, anyOf: unusedMetadataKeys) { continue }
                 let value = await metadataStringValue(for: item)
+                if let field = MusicDetailField.metadataField(for: rawKey) ?? MusicDetailField.metadataField(for: identifier),
+                   let value, !value.isEmpty, musicDetails[field.rawValue] == nil {
+                    musicDetails[field.rawValue] = value
+                }
 
                 if keyMatches(key, anyOf: ["title", "©nam"]) {
                     title = title ?? value
@@ -107,45 +133,30 @@ enum FileMetadataReader {
                     trackNumber = trackNumber ?? normalizedOrdinal(value)
                 } else if keyMatches(key, anyOf: ["disc", "disk", "discnumber", "disknumber", "tpos"]) || keyMatches(identifier, anyOf: ["disc", "disk", "discnumber", "disknumber", "tpos"]) {
                     discNumber = discNumber ?? normalizedOrdinal(value)
-                } else if keyMatches(key, anyOf: ["creationdate", "creation date", "created", "encodeddate", "recordeddate", "releasedate", "release date", "date", "year", "©day"]) {
+                } else if keyMatches(key, anyOf: ["creationdate", "creation date", "created", "encodeddate", "recordeddate", "releasedate", "release date", "date", "year", "©day", "tyer", "tdrc", "tdor", "tory"]) {
                     year = year ?? normalizedYear(value)
                     contentCreationDate = contentCreationDate ?? normalizedDate(value)
                 }
             }
 
-            if trackNumber == nil || discNumber == nil {
-                let id3Metadata = try await asset.loadMetadata(for: .id3Metadata)
-                for item in id3Metadata where trackNumber == nil || discNumber == nil {
-                    let rawKey = metadataKey(for: item)
-                    let key = rawKey.lowercased()
-                    let identifier = item.identifier?.rawValue.lowercased() ?? ""
-                    let value = await metadataStringValue(for: item)
-
-                    if trackNumber == nil, keyMatches(key, anyOf: ["track", "tracknumber", "trkn", "trck"]) || keyMatches(identifier, anyOf: ["track", "tracknumber", "trkn", "trck"]) {
-                        trackNumber = normalizedOrdinal(value)
-                    } else if discNumber == nil, keyMatches(key, anyOf: ["disc", "disk", "discnumber", "disknumber", "tpos"]) || keyMatches(identifier, anyOf: ["disc", "disk", "discnumber", "disknumber", "tpos"]) {
-                        discNumber = normalizedOrdinal(value)
-                    }
-                }
-            }
-
             let duration = try await asset.load(.duration)
-            if duration.isNumeric && duration.seconds.isFinite {
-                durationMs = Int((duration.seconds * 1000.0).rounded())
+            let milliseconds = (duration.seconds * 1000.0).rounded()
+            if duration.isNumeric && milliseconds.isFinite && milliseconds >= 0 && milliseconds < Double(Int.max) {
+                durationMs = Int(milliseconds)
             }
         } catch {
             // Gracefully handle errors (e.g., FLAC decoder unavailable)
         }
 
-        let filenameTitle = url.deletingPathExtension().lastPathComponent
+        let filenameTitle = StemsFile.isCandidate(url) ? url.deletingPathExtension().deletingPathExtension().lastPathComponent : url.deletingPathExtension().lastPathComponent
         let finalTitle = title?.nilIfEmpty ?? filenameTitle
         let finalArtist = artist?.nilIfEmpty ?? "Unknown Artist"
         let finalAlbum = album?.nilIfEmpty
         let fileCreationDate = values?.creationDate ?? fileAttributeDate(url: url, key: .creationDate)
         let fileModificationDate = values?.contentModificationDate ?? fileAttributeDate(url: url, key: .modificationDate)
         let fileSize = values?.fileSize ?? fileAttributeSize(url: url)
-        let typeIdentifier = values?.typeIdentifier
-        let typeDescription = values?.localizedTypeDescription ?? fallbackTypeDescription(for: url, typeIdentifier: typeIdentifier)
+        let typeIdentifier = isAudioOnly == true ? UTType.audio.identifier : values?.typeIdentifier
+        let typeDescription = stems != nil ? String(localized: "Stem Audio") : (values?.localizedTypeDescription ?? fallbackTypeDescription(for: url, typeIdentifier: typeIdentifier))
 
         return FileInfo(
             id: url.path,
@@ -155,7 +166,7 @@ enum FileMetadataReader {
             album: finalAlbum,
             durationMs: durationMs,
             genre: genre?.nilIfEmpty,
-            year: year?.nilIfEmpty ?? normalizedYear(from: contentCreationDate ?? fileCreationDate),
+            year: year?.nilIfEmpty ?? normalizedYear(from: contentCreationDate),
             albumArtist: albumArtist?.nilIfEmpty,
             composer: composer?.nilIfEmpty,
             trackNumber: trackNumber?.nilIfEmpty,
@@ -165,7 +176,12 @@ enum FileMetadataReader {
             fileModificationDate: fileModificationDate,
             fileSizeBytes: fileSize,
             typeIdentifier: typeIdentifier,
-            localizedTypeDescription: typeDescription
+            localizedTypeDescription: typeDescription,
+            musicDetails: musicDetails.isEmpty ? nil : musicDetails,
+            musicMetadataVersion: 3,
+            embeddedMetadataFields: Set([("title", title), ("artist", artist), ("album", album), ("genre", genre), ("year", year)].compactMap { $0.1?.nilIfEmpty == nil ? nil : $0.0 }),
+            isAudioOnly: isAudioOnly,
+            stems: stems
         )
     }
 
@@ -173,7 +189,9 @@ enum FileMetadataReader {
         if item.isDirectory {
             return item.fileCreationDate != nil || item.fileModificationDate != nil || item.localizedTypeDescription != nil
         }
-        return item.fileSizeBytes != nil && item.typeIdentifier != nil && item.fileModificationDate != nil
+        guard item.fileSizeBytes != nil, item.fileModificationDate != nil else { return false }
+        return !isSupportedMediaFile(url: URL(fileURLWithPath: item.id), typeIdentifier: item.typeIdentifier)
+            || item.musicMetadataVersion == 3
     }
 
     private static func metadataKey(for item: AVMetadataItem) -> String {

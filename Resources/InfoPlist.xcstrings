@@ -1,78 +1,175 @@
 {
-  "sourceLanguage": "en",
-  "strings": {
-    "CFBundleDisplayName": {
-      "comment": "Bundle display name",
-      "extractionState": "extracted_with_value",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "new",
-            "value": "Medio"
+  "sourceLanguage" : "en",
+  "strings" : {
+    "CFBundleDisplayName" : {
+      "comment" : "Bundle display name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Medio"
           }
         }
       }
     },
-    "CFBundleName": {
-      "comment": "Bundle name",
-      "extractionState": "extracted_with_value",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "new",
-            "value": "Medio"
+    "CFBundleName" : {
+      "comment" : "Bundle name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Medio"
           }
         }
       }
     },
-    "Medio Internal Drag Items": {},
-    "NSLocalNetworkUsageDescription": {
-      "extractionState": "manual",
-      "localizations": {
-        "cs": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio sdílí aktuální zvuk s prohlížeči ve vaší Wi-Fi pouze po spuštění sdílení."
+    "Medio Internal Drag Items" : {
+
+    },
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "bg" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio се свързва с музикалните сървъри, които добавяте в местната мрежа, и споделя аудио с браузъри, когато стартирате сесия за споделяне."
           }
         },
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio teilt das aktuelle Audio nur dann mit Browsern in deinem WLAN, wenn du eine Freigabesitzung startest."
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio se připojuje k hudebním serverům, které přidáte ve své místní síti, a sdílí zvuk s prohlížeči po spuštění sdílení."
           }
         },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio shares the current audio with browsers on your Wi-Fi only when you start a sharing session."
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio verbindet sich mit Musikservern, die du in deinem lokalen Netzwerk hinzufügst, und teilt Audio mit Browsern, wenn du eine Freigabesitzung startest."
           }
         },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio partage l’audio actuel avec les navigateurs sur votre Wi-Fi uniquement lorsque vous démarrez une session de partage."
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio connects to music servers you add on your local network and shares audio with browsers when you start a sharing session."
           }
         },
-        "fr-CA": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio partage l’audio actuel avec les navigateurs sur votre Wi-Fi uniquement lorsque vous démarrez une session de partage."
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio se connecte aux serveurs musicaux que vous ajoutez sur votre réseau local et partage l’audio avec les navigateurs lorsque vous lancez une session de partage."
           }
         },
-        "bg": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio споделя текущото аудио с браузъри във вашата Wi-Fi мрежа само когато стартирате сесия за споделяне."
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio se connecte aux serveurs musicaux que vous ajoutez sur votre réseau local et partage l’audio avec les navigateurs lorsque vous lancez une session de partage."
           }
         },
-        "sk": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Medio zdieľa aktuálny zvuk s prehliadačmi vo vašej Wi-Fi iba vtedy, keď spustíte reláciu zdieľania."
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio sa pripája k hudobným serverom, ktoré pridáte vo svojej miestnej sieti, a zdieľa zvuk s prehliadačmi po spustení zdieľania."
+          }
+        }
+      }
+    },
+    "NSSiriUsageDescription" : {
+      "comment" : "Privacy - Siri Usage Description",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "bg" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Използвайте Siri за търсене и възпроизвеждане на музика от локалната библиотека на Medio."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Použijte Siri k hledání a přehrávání hudby z místní knihovny Medio."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwende Siri, um Musik aus deiner lokalen Medio-Mediathek zu finden und abzuspielen."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Use Siri to find and play music from your local Medio library."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisez Siri pour rechercher et écouter la musique de votre bibliothèque Medio locale."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Utilisez Siri pour rechercher et écouter la musique de votre bibliothèque Medio locale."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Použite Siri na hľadanie a prehrávanie hudby z miestnej knižnice Medio."
+          }
+        }
+      }
+    },
+    "NSSpeechRecognitionUsageDescription" : {
+      "comment" : "Privacy - Speech Recognition Usage Description",
+      "localizations" : {
+        "bg" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio сравнява диалога на това устройство, за да синхронизира субтитрите на филма."
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio porovnává dialogy na tomto zařízení a synchronizuje titulky k filmu."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio gleicht Dialoge auf diesem Gerät ab, um Filmuntertitel zu synchronisieren."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio matches dialogue on this device to synchronize your movie subtitles."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio compare les dialogues sur cet appareil pour synchroniser les sous-titres de votre film."
+          }
+        },
+        "fr-CA" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio compare les dialogues sur cet appareil pour synchroniser les sous-titres de votre film."
+          }
+        },
+        "sk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Medio porovnáva dialógy na tomto zariadení a synchronizuje titulky k filmu."
           }
         }
       }
     }
   },
-  "version": "1.0"
+  "version" : "1.0"
 }

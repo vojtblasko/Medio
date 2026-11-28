@@ -22,19 +22,56 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Medio shares the current audio with browsers on your Wi-Fi only when you start a sharing session.</string>
-	<key>NSBonjourServices</key>
-	<array><string>_medio-audio._tcp</string></array>
+	<key>INIntentsSupported</key>
+	<array>
+		<string>INPlayMediaIntent</string>
+	</array>
+	<key>INSupportedMediaCategories</key>
+	<array>
+		<string>INMediaCategoryMusic</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>MedioAppGroup</key>
+	<string>$(MEDIO_APP_GROUP_ID)</string>
+	<key>MedioSupportHostAndPath</key>
+	<string>$(MEDIO_SUPPORT_HOST_AND_PATH)</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_medio-audio._tcp</string>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Medio connects to music servers you add on your local network and shares audio with browsers when you start a sharing session.</string>
+	<key>NSSiriUsageDescription</key>
+	<string>Use Siri to find and play music from your local Medio library.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>CPTemplateApplicationSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneClassName</key>
+					<string>CPTemplateApplicationScene</string>
+					<key>UISceneConfigurationName</key>
+					<string>CarPlay</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).MedioCarPlaySceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
 	</dict>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Medio matches dialogue on this device to synchronize your movie subtitles.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
@@ -46,6 +83,15 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UISupportsDocumentBrowser</key>
 	<true/>
@@ -59,7 +105,18 @@
 			<key>UTTypeDescription</key>
 			<string>Medio Internal Drag Items</string>
 			<key>UTTypeIdentifier</key>
-			<string>com.vojtech.medio.internal-move-paths</string>
+			<string>com.medio.app.internal-move-paths</string>
+		</dict>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).lyrics</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>medio</string>
+			</array>
 		</dict>
 	</array>
 </dict>
