@@ -2624,6 +2624,7 @@ final class ArtistViewModel: ScreenViewModel {
             .store(in: &cancellables)
         settingsStore?.$appCanConnectToInternet
             .removeDuplicates()
+            .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 // Turning networking off must still load an already saved portrait.

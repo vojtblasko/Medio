@@ -3028,11 +3028,23 @@ final class ArtistProfileRepositoryTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: directory) }
         let repository = UserDefaultsArtistProfileRepository(defaults: defaults, cacheDirectory: directory)
         repository.setImage(makeTestImage(), for: "Example Artist")
+        XCTAssertEqual(repository.cachedImageCount(), 1)
+
         let settings = SettingsStore(defaults: defaults)
         settings.appCanConnectToInternet = false
-        let vm = ArtistViewModel(name: "Example Artist", libraryStore: LibraryStore(), playbackService: InMemoryPlaybackService(store: PlaybackStore()), settingsStore: settings, listeningHistoryRepository: StubListeningHistoryRepository(sessions: []), artistProfileRepository: repository)
-        let deadline = Date().addingTimeInterval(2)
-        while vm.artistImage == nil && Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+        let reloadedRepository = UserDefaultsArtistProfileRepository(defaults: defaults, cacheDirectory: directory)
+        let vm = ArtistViewModel(
+            name: "Example Artist",
+            libraryStore: LibraryStore(),
+            playbackService: InMemoryPlaybackService(store: PlaybackStore()),
+            settingsStore: settings,
+            listeningHistoryRepository: StubListeningHistoryRepository(sessions: []),
+            artistProfileRepository: reloadedRepository
+        )
+        let portraitLoaded = expectation(description: "Shows the saved portrait with internet access disabled")
+        let observation = vm.$artistImage.compactMap { $0 }.first().sink { _ in portraitLoaded.fulfill() }
+        defer { observation.cancel() }
+        await fulfillment(of: [portraitLoaded], timeout: 10)
         XCTAssertNotNil(vm.artistImage)
     }
 
@@ -3800,8 +3812,8 @@ final class AudioSharingReceiverTests: XCTestCase {
         let documents = try XCTUnwrap(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
         let file = documents.appendingPathComponent("receiver-test-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: file) }
-        // Thirty seconds of silence leaves room for cold WebKit startup while
-        // the host clock advances. PCM mono, 8 kHz / 16-bit; no external media.
+        // A 30-second PCM fixture, mono 8 kHz / 16-bit, without external media.
+        // Start its clock only after WebKit is ready to receive audio.
         var wav = Data()
         func ascii(_ value: String) { wav.append(contentsOf: value.utf8) }
         func word(_ value: UInt16) { var value = value.littleEndian; withUnsafeBytes(of: &value) { wav.append(contentsOf: $0) } }
@@ -3812,14 +3824,15 @@ final class AudioSharingReceiverTests: XCTestCase {
         let item = MediaItem(id: file.path, title: "Receiver <test>", artist: "Local", isVideo: false)
         let prepared = await SharedAudioTrack.prepare(item: item)
         let track = try XCTUnwrap(prepared)
-        server.update(track: track, state: SharedAudioState(track: track.id, title: item.title, position: 0, playing: true))
+        server.update(track: track, state: SharedAudioState(track: track.id, title: item.title, position: 0, playing: false))
         let configuration = WKWebViewConfiguration()
         configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 700), configuration: configuration)
-        let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow }
-        window?.addSubview(web)
+        let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows).first { $0.isKeyWindow })
+        window.addSubview(web)
         defer { web.removeFromSuperview(); web.stopLoading() }
+        XCTAssertTrue(web.window === window)
         let serverPort = try XCTUnwrap(box.get(), "Loopback listener did not become ready")
         let loaded = expectation(description: "Receiver page loads")
         let delegate = SharingNavigationDelegate(loaded: loaded)
@@ -3827,53 +3840,73 @@ final class AudioSharingReceiverTests: XCTestCase {
         web.load(URLRequest(url: URL(string: "http://127.0.0.1:\(serverPort)/#code=654321")!))
         await fulfillment(of: [loaded], timeout: 30)
         try await waitFor(web, expression: "location.hash === ''")
-        try await waitFor(web, expression: "!document.getElementById('player').hidden && latest?.track !== null")
-        try await evaluate(web, script: "document.getElementById('listen').click();true")
-        try await waitFor(web, expression: "following && context.state === 'running' && sources.size > 0", timeout: 30)
+        try await waitFor(web, expression: "!document.getElementById('player').hidden && !!latest?.track && latest.playing === false && !following")
+        try await evaluate(web, script: "document.getElementById('listen').click();true", returning: Bool.self)
+        try await waitFor(web, expression: "following && context.state === 'running'")
+        server.update(track: track, state: SharedAudioState(track: track.id, title: item.title, position: 0, playing: true))
+        try await waitFor(web, expression: "following && sources.size > 0", timeout: 30)
         try await waitFor(web, expression: "document.getElementById('title').textContent === 'Receiver <test>' && !document.querySelector('#title test')")
-        let hasNoScrubber = try await evaluate(web, script: "document.querySelectorAll('audio,input[type=range]').length === 0")
-        XCTAssertTrue(hasNoScrubber)
+        let hasNoScrubber = try await evaluate(web, script: "document.querySelectorAll('audio,input[type=range]').length === 0", returning: Bool.self)
+        XCTAssertEqual(hasNoScrubber, true)
+        try await evaluate(web, script: """
+            (() => {
+              const realFetch = window.fetch;
+              window.fetch = (url, options) => {
+                if (String(url).startsWith('/state?')) {
+                  window.fetch = realFetch;
+                  window.receiverDroppedStateAt = performance.now();
+                  return Promise.reject(new TypeError('Simulated lost state response'));
+                }
+                return realFetch.call(window, url, options);
+              };
+              return true;
+            })()
+            """, returning: Bool.self)
+        try await waitFor(web, expression: "latest?.receivedAt > window.receiverDroppedStateAt && following && sources.size > 0")
         let nextTrack = SharedAudioTrack(id: UUID().uuidString, url: track.url, mimeType: track.mimeType, size: track.size)
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 0, playing: true))
         try await waitFor(web, expression: "document.getElementById('title').textContent === 'Next song' && sources.size > 0 && document.getElementById('listen').hidden", timeout: 30)
         let pausedAt = Date()
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 1, playing: false))
-        try await waitFor(web, expression: "latest.playing === false && sources.size === 0 && document.getElementById('listen').hidden", timeout: 2)
+        try await waitFor(web, expression: "latest?.playing === false && sources.size === 0 && document.getElementById('listen').hidden", timeout: 2)
         XCTAssertLessThan(Date().timeIntervalSince(pausedAt), 1, "Host pause should be delivered by the pending state request")
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 1, playing: true))
-        try await waitFor(web, expression: "latest.playing && sources.size > 0")
+        try await waitFor(web, expression: "latest?.playing && sources.size > 0")
         // Seek on the host invalidates the old epoch and schedules only the new timeline.
         server.update(track: nextTrack, state: SharedAudioState(track: nextTrack.id, title: "Next song", position: 15, playing: true))
-        try await waitFor(web, expression: "latest.position >= 15 && nextStart >= 15 && sources.size > 0")
+        try await waitFor(web, expression: "latest?.position >= 15 && nextStart >= 15 && sources.size > 0")
         server.stop()
         try await waitFor(web, expression: "document.getElementById('player').hidden", timeout: 20)
     }
 
     @discardableResult
-    private func evaluate(_ web: WKWebView, script: String) async throws -> Bool {
-        try await withCheckedThrowingContinuation { continuation in
-            web.evaluateJavaScript(script) { result, error in
-                if let error { continuation.resume(throwing: NSError(domain: "ReceiverEvaluation", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(script): \(error)"])) }
-                else { continuation.resume(returning: result as? Bool ?? false) }
-            }
+    private func evaluate<Value>(_ web: WKWebView, script: String, returning _: Value.Type, timeout: TimeInterval = 5) async throws -> Value? {
+        let completed = XCTestExpectation(description: "Receiver script finishes")
+        var outcome: Result<Value?, Error>?
+        web.evaluateJavaScript(script) { result, error in
+            if let error { outcome = .failure(error) }
+            else { outcome = .success(result as? Value) }
+            completed.fulfill()
         }
+        guard await XCTWaiter.fulfillment(of: [completed], timeout: timeout) == .completed,
+              let outcome else {
+            throw NSError(domain: "ReceiverEvaluation", code: 1, userInfo: [NSLocalizedDescriptionKey: "Receiver script timed out: \(script)"])
+        }
+        return try outcome.get()
     }
 
     private func waitFor(_ web: WKWebView, expression: String, timeout: TimeInterval = 15) async throws {
         print("Receiver check: \(expression)")
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if try await evaluate(web, script: expression) { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        while true {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            if try await evaluate(web, script: "Boolean(\(expression))", returning: Bool.self, timeout: remaining) == true { return }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        let diagnostic = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
-            web.evaluateJavaScript("JSON.stringify({status:document.getElementById('status').textContent,context:context?.state,following,sources:sources.size,latest,nextStart})") { result, error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume(returning: result as? String ?? "No browser state") }
-            }
-        }
+        let diagnostic = (try? await evaluate(web, script: "JSON.stringify({status:document.getElementById('status').textContent,context:context?.state,following,sources:sources.size,latest,nextStart})",
+                                              returning: String.self, timeout: 3)) ?? "No browser state"
         throw NSError(domain: "AudioSharingReceiverTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Receiver condition timed out: \(expression). \(diagnostic)"])
-
     }
 }
 

@@ -39,16 +39,22 @@ enum SharingReceiverPage {
         let token='',generation=0,latest=null,following=false,context=null,streamEpoch=-1,lastReceived=0,nextStart=null,pumping=false,chunkGeneration=0;
         let sources=new Set(),lastVersion=-1,audioAnchor=null;
         const message=text=>el('status').textContent=text;
-        function requestSignal(ms){const controller=new AbortController();setTimeout(()=>controller.abort(),ms);return controller.signal;}
+        async function request(url,options,timeout,read){
+          const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
+          try{
+            const response=await fetch(url,{...options,signal:controller.signal});
+            return {ok:response.ok,status:response.status,body:response.ok?await read(response):null};
+          }finally{clearTimeout(timer);}
+        }
         function flush(){chunkGeneration++;for(const node of sources){try{node.stop();}catch{}node.disconnect();}sources.clear();nextStart=null;audioAnchor=null;}
         function stop(){generation++;flush();token='';latest=null;following=false;streamEpoch=-1;lastVersion=-1;el('player').hidden=true;el('join').hidden=false;if(context)context.suspend().catch(()=>{});}
         el('disconnect').onclick=()=>{stop();message('');};
         el('join').onsubmit=async event=>{
           event.preventDefault();el('connect').disabled=true;
           try{
-            const response=await fetch('/join',{method:'POST',headers:{'Content-Type':'text/plain'},body:el('code').value,cache:'no-store',signal:requestSignal(8000)});
+            const response=await request('/join',{method:'POST',headers:{'Content-Type':'text/plain'},body:el('code').value,cache:'no-store'},8000,response=>response.json());
             if(!response.ok){message(response.status===429?t.busy:t.wrong);return;}
-            token=(await response.json()).token;el('code').value='';el('join').hidden=true;el('player').hidden=false;el('listen').hidden=false;message(t.ready);poll(++generation);
+            token=response.body.token;el('code').value='';el('join').hidden=true;el('player').hidden=false;el('listen').hidden=false;message(t.ready);poll(++generation);
           }catch{message(t.ended);}finally{el('connect').disabled=false;}
         };
         el('listen').onclick=async()=>{
@@ -78,9 +84,9 @@ enum SharingReceiverPage {
             const start=nextStart;
             if(start>position+0.65)return;
             nextStart+=0.5;
-            const response=await fetch('/live/'+encodeURIComponent(track)+'?at='+start+'&epoch='+epoch,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:requestSignal(1200)});
+            const response=await request('/live/'+encodeURIComponent(track)+'?at='+start+'&epoch='+epoch,{headers:{Authorization:'Bearer '+token},cache:'no-store'},1200,response=>response.arrayBuffer());
             if(!response.ok){if(run===generation&&revision===chunkGeneration)nextStart=null;return;}
-            const buffer=await context.decodeAudioData(await response.arrayBuffer());
+            const buffer=await context.decodeAudioData(response.body);
             if(run!==generation||revision!==chunkGeneration||!latest?.playing||performance.now()-lastReceived>650)return;
             const measured=audioTimeFor(start);
             if(!audioAnchor)audioAnchor={position:start,time:measured};
@@ -94,13 +100,14 @@ enum SharingReceiverPage {
           }catch{if(run===generation&&revision===chunkGeneration)nextStart=null;}
           finally{pumping=false;}
         }
-        async function poll(run){
+        async function poll(run,failures=0){
           if(!token||run!==generation)return;
           try{
             const requestedAt=performance.now();
-            const response=await fetch('/state?after='+lastVersion,{headers:{Authorization:'Bearer '+token},cache:'no-store',signal:requestSignal(1000)});
-            if(!response.ok)throw new Error('session');
-            const state=await response.json();if(run!==generation)return;
+            const response=await request('/state?after='+lastVersion,{headers:{Authorization:'Bearer '+token},cache:'no-store'},2000,response=>response.json());
+            if(run!==generation)return;
+            if(!response.ok){stop();message(t.ended);return;}
+            const state=response.body;
             const receivedAt=performance.now();
             // Subtract the server's long-poll hold time before estimating one-way delay.
             const transit=Math.max(0,(receivedAt-requestedAt)/1000-(state.heldSeconds||0))/2;
@@ -114,6 +121,10 @@ enum SharingReceiverPage {
             pump();
           }catch{
             if(run!==generation)return;
+            // Audio must stop until the host's state can be verified again.
+            lastReceived=-Infinity;
+            flush();
+            if(failures<2){setTimeout(()=>poll(run,failures+1),150);return;}
             stop();message(t.ended);return;
           }
           if(run===generation)setTimeout(()=>poll(run),0);
