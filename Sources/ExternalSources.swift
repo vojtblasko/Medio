@@ -1109,9 +1109,20 @@ final class ExternalCatalogUITestProtocol: URLProtocol, @unchecked Sendable {
             let albumCount = min(101, Int(query["albumCount"] ?? "0") ?? 0)
             let artistOffset = Int(query["artistOffset"] ?? "0") ?? 0
             let artistCount = min(101, Int(query["artistCount"] ?? "0") ?? 0)
-            let songLimit = ProcessInfo.processInfo.arguments.contains("-medioUITestRemotePaths") ? 253 : 2_000_000
+            let smallPaginationFixture = ProcessInfo.processInfo.arguments.contains("-medioUITestRemotePaginatedSongs")
+            let firstPageSize = RemoteCatalogPage.size
+            let songLimit = smallPaginationFixture ? firstPageSize + 3 : (ProcessInfo.processInfo.arguments.contains("-medioUITestRemotePaths") ? 253 : 2_000_000)
+            let songs = empty || songOffset >= songLimit ? [] : (songOffset..<min(songLimit, songOffset + songCount)).map { index in
+                guard smallPaginationFixture else { return song(index) }
+                // Duplicate IDs keep the first response full while the visible list stays small.
+                let row = index < firstPageSize ? index % 16 : index
+                var record = song(row)
+                record["title"] = String(format: "Paged Song %03d", row)
+                if index >= firstPageSize { record["id"] = "paging-next-\(index - firstPageSize)" }
+                return record
+            }
             result["searchResult3"] = [
-                "song": empty || songOffset >= songLimit ? [] : (songOffset..<min(songLimit, songOffset + songCount)).map { song($0) },
+                "song": songs,
                 "album": empty || albumOffset >= 200_000 ? [] : (albumOffset..<min(200_000, albumOffset + albumCount)).map { album($0) },
                 "artist": empty || artistOffset >= 20_000 ? [] : (artistOffset..<min(20_000, artistOffset + artistCount)).map { artist($0) },
             ]

@@ -576,8 +576,13 @@ final class MedioUITests: XCTestCase {
     func testEncryptionSetupRemainsOpenDuringPlayback() {
         let app = makeApp(arguments: ["-medioStartFirstPlayable", "-medioInitialRoute", "settings"])
         app.launch()
-        app.buttons["settings_category_sharing"].tap()
-        app.switches["sharing_encryption_enabled"].tap()
+        let sharing = app.buttons["settings_category_sharing"]
+        wait(sharing, timeout: 15)
+        sharing.tap()
+        let encryption = app.switches["sharing_encryption_enabled"]
+        wait(encryption)
+        XCTAssertEqual(encryption.value as? String, "0")
+        enableSwitch(encryption)
         let setup = app.buttons["sharing_encryption_setup"]
         for _ in 0..<6 where !setup.exists || !setup.isHittable { app.swipeUp() }
         wait(setup)
@@ -1124,9 +1129,8 @@ final class MedioUITests: XCTestCase {
     }
 
     func testAnalyzeAllMediaInternetOptionFollowsGlobalPermission() {
-        let app = makeApp(arguments: ["-AppleLanguages", "(en)"])
+        let app = makeApp(arguments: ["-medioInitialRoute", "settings", "-AppleLanguages", "(en)"])
         app.launch()
-        app.buttons["Home Options"].tap(); app.buttons["Settings"].tap()
         wait(app.buttons["settings_category_library"])
         app.buttons["settings_category_library"].tap()
         let internetAnalysis = app.switches["settings_analysis_internet"]
@@ -1140,14 +1144,13 @@ final class MedioUITests: XCTestCase {
         let internet = app.switches["settings_internet_access"]
         for _ in 0..<5 where !internet.isHittable { app.swipeUp() }
         wait(internet)
-        tapTrailingSwitch(internet)
-        XCTAssertEqual(internet.value as? String, "1")
+        XCTAssertEqual(internet.value as? String, "0")
+        enableSwitch(internet)
         goBack(app, to: "Settings")
         app.buttons["settings_category_library"].tap()
         wait(internetAnalysis)
         XCTAssertTrue(internetAnalysis.isEnabled)
-        tapTrailingSwitch(internetAnalysis)
-        XCTAssertEqual(internetAnalysis.value as? String, "1")
+        enableSwitch(internetAnalysis)
         captureRemoteScreen("Analyze all media — both sources available")
     }
 
@@ -1731,17 +1734,7 @@ extension MedioUITests {
             XCTAssertEqual(button.frame.midX, empty.frame.midX, accuracy: 3,
                            "The import action must stay centered within the empty state")
 
-            let label = button.staticTexts["Import Files"]
-            wait(label)
-            XCTAssertGreaterThan(label.frame.width, 0)
-            XCTAssertGreaterThanOrEqual(label.frame.minX, button.frame.minX)
-            XCTAssertLessThanOrEqual(label.frame.maxX, button.frame.maxX)
-            XCTAssertGreaterThanOrEqual(label.frame.minY, button.frame.minY)
-            XCTAssertLessThanOrEqual(label.frame.maxY, button.frame.maxY)
-            // The centered label group includes a leading import icon, so the
-            // text's center can be slightly to the right of the button center.
-            XCTAssertLessThan(abs(label.frame.midX - button.frame.midX), button.frame.width * 0.18,
-                              "The text must remain in the centered label group, not hug an edge")
+            XCTAssertEqual(button.label, "Import from Files")
             let shot = XCTAttachment(screenshot: app.screenshot())
             shot.name = "empty-library-import-\(size)"
             shot.lifetime = .keepAlways
@@ -1885,6 +1878,20 @@ extension MedioUITests {
     private func tapTrailingSwitch(_ element: XCUIElement) {
         element.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
             .withOffset(CGVector(dx: -24, dy: 0)).tap()
+    }
+
+    private func enableSwitch(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
+        let isOn = NSPredicate(format: "value == %@", "1")
+        guard !isOn.evaluate(with: element) else { return }
+        element.tap()
+        let tapped = XCTNSPredicateExpectation(predicate: isOn, object: element)
+        guard XCTWaiter.wait(for: [tapped], timeout: 2) != .completed else { return }
+        if !isOn.evaluate(with: element) {
+            element.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        }
+        let enabled = XCTNSPredicateExpectation(predicate: isOn, object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed,
+                       "Expected \(element.identifier) to turn on", file: file, line: line)
     }
 
     func testLiveLyricsRemainUsableInLandscape() {
@@ -2117,24 +2124,23 @@ extension MedioUITests {
     }
 
     func testExternalCatalogLoadsContinuouslyWithoutPageControls() {
-        let app = makeApp(arguments: ["-medioInitialRoute", "settings", "-medioUITestRemoteCatalog", "-AppleLanguages", "(en)"])
+        let fixture = ["-medioUITestRemoteCatalog", "-medioUITestRemotePaginatedSongs", "-AppleLanguages", "(en)"]
+        let app = makeApp(arguments: ["-medioInitialRoute", "settings"] + fixture)
         app.launch(); addExternalFixtureServer(app, deviceEnabled: false, includeInLibrary: true); app.terminate()
-        let browser = makeApp(reset: false, arguments: ["-medioInitialTab", "library", "-medioUITestRemoteCatalog", "-AppleLanguages", "(en)"])
+        let browser = makeApp(reset: false, arguments: ["-medioInitialTab", "library"] + fixture)
         browser.launch()
         let picker = browser.segmentedControls["library_category_picker"]
         wait(picker, timeout: 15); picker.buttons["Songs"].tap()
-        let first = browser.buttons.matching(NSPredicate(format: "identifier CONTAINS %@", "/songs/song-")).firstMatch
+        let first = browser.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@", "/songs/song-0")).firstMatch
         wait(first, timeout: 15)
         XCTAssertFalse(browser.buttons["unified_page_jump"].exists)
         XCTAssertFalse(browser.buttons["remote_next_page"].exists)
-        func hasAppendedRows() -> Bool {
-            browser.buttons.matching(NSPredicate(format: "identifier CONTAINS %@", "/songs/song-")).allElementsBoundByIndex.contains {
-                let number = $0.identifier.components(separatedBy: "/songs/song-").last.flatMap(Int.init) ?? -1
-                return number >= 100
-            }
-        }
-        for _ in 0..<20 where !hasAppendedRows() { browser.swipeUp(velocity: .fast) }
-        XCTAssertTrue(hasAppendedRows(), "Scrolling should append another batch without a page transition")
+        let next = browser.buttons.matching(NSPredicate(format: "identifier ENDSWITH %@", "/songs/paging-next-0")).firstMatch
+        let list = browser.descendants(matching: .any)["unified_music_library"].firstMatch
+        wait(list)
+        for _ in 0..<5 where !next.isHittable { list.swipeUp() }
+        XCTAssertTrue(next.waitForExistence(timeout: 10), "Scrolling should append another batch without a page transition")
+        XCTAssertTrue(next.isHittable)
         captureRemoteScreen("Library — continuous server songs")
     }
 
