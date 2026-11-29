@@ -2124,6 +2124,44 @@ private extension View {
     }
 }
 
+private struct CollectionSearchField: View {
+    @Binding var query: String
+    let prompt: LocalizedStringKey
+    let identifier: String
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField(prompt, text: $query)
+                .focused($isFocused)
+                .submitLabel(.search)
+                .onSubmit { isFocused = false }
+                .accessibilityIdentifier(identifier)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear")
+                .accessibilityIdentifier("collection_clear_search")
+            }
+        }
+        .padding(.leading, 12)
+        .frame(minHeight: 44)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .background(Color(uiColor: .systemBackground))
+    }
+}
+
 struct AlbumPanel: View {
     @ObservedObject private var sources = ExternalSourceStore.shared
     @ObservedObject var vm: AlbumViewModel
@@ -2210,9 +2248,11 @@ struct AlbumPanel: View {
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: vm.query) { _ in if vm.isRemote { vm.recompute() } }
-            .searchable(text: $vm.query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search songs or lyrics in this album")
             .safeAreaInset(edge: .top, spacing: 0) {
-                SearchScopeChips(scope: $vm.searchScope, scopes: [.songs, .lyrics], sort: $vm.searchSort, query: vm.query, defaultSortTitle: vm.query.isEmpty ? String(localized: "Track Order") : String(localized: "Relevance"))
+                VStack(spacing: 0) {
+                    CollectionSearchField(query: $vm.query, prompt: "Search songs or lyrics in this album", identifier: "album_collection_search")
+                    SearchScopeChips(scope: $vm.searchScope, scopes: [.songs, .lyrics], sort: $vm.searchSort, query: vm.query, defaultSortTitle: vm.query.isEmpty ? String(localized: "Track Order") : String(localized: "Relevance"))
+                }
             }
             .browserOptionsToolbar {
                 ToolbarGlassMenu(accessibilityLabel: String(localized: "Album Options")) {
@@ -2694,9 +2734,11 @@ struct ArtistPanel: View {
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: vm.query) { _ in if vm.isRemote { vm.recompute() } }
-            .searchable(text: $vm.query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search this artist’s songs, albums or lyrics")
             .safeAreaInset(edge: .top, spacing: 0) {
-                SearchScopeChips(scope: $vm.searchScope, scopes: [.all, .songs, .albums, .lyrics], sort: $vm.searchSort, query: vm.query)
+                VStack(spacing: 0) {
+                    CollectionSearchField(query: $vm.query, prompt: "Search this artist’s songs, albums or lyrics", identifier: "artist_collection_search")
+                    SearchScopeChips(scope: $vm.searchScope, scopes: [.all, .songs, .albums, .lyrics], sort: $vm.searchSort, query: vm.query)
+                }
             }
             .browserOptionsToolbar {
                 ToolbarGlassMenu(accessibilityLabel: String(localized: "Artist Options")) {

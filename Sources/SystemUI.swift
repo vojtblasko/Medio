@@ -261,6 +261,10 @@ private struct DocumentPickerView: UIViewControllerRepresentable {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
         picker.allowsMultipleSelection = allowsMultipleSelection
         picker.delegate = context.coordinator
+        if AppRuntime.isUITesting, contentTypes == [.image],
+           ProcessInfo.processInfo.arguments.contains("-medioUITestPriorityImage") {
+            picker.directoryURL = AppFileRoot.documentsURL
+        }
         return picker
     }
 

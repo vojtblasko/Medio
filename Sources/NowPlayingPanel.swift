@@ -2001,7 +2001,7 @@ private struct NowPlayingMetadata: View {
             }
             if !album.isEmpty {
                 if !artistNames.isEmpty { separator(" · ") }
-                Text(album)
+                Text(album).accessibilityIdentifier("now_playing_album")
             }
             if !year.isEmpty {
                 if !artistNames.isEmpty || !album.isEmpty { separator(" · ") }

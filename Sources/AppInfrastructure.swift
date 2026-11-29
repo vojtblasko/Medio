@@ -204,7 +204,10 @@ struct UITestMediaLibraryRepository: MediaLibraryRepository, MediaLibraryProgres
         ProcessInfo.processInfo.arguments.contains("-medioUITestLibraryFailure")
     }
 
-    private var bypassesCache: Bool { isEmpty || isSlow || shouldFail }
+    private var bypassesCache: Bool {
+        let hasCachedFixture = ProcessInfo.processInfo.arguments.contains("-medioUITestCachedLibraryRefresh")
+        return isEmpty || shouldFail || (isSlow && !hasCachedFixture)
+    }
 
     func loadLibrary() async throws -> (items: [FileInfo], songs: [FileInfo], albums: [ShadowAlbum], artists: [ShadowArtist]) {
         let items = try await scanAndCacheItems()

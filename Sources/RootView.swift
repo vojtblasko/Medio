@@ -1190,6 +1190,11 @@ private struct NativeTabPlayer: View {
     private var showsAlbumMetadata: Bool {
         showAlbumYear && placement != .inline && dynamicTypeSize <= .large
     }
+    private var albumMetadata: String? {
+        guard showsAlbumMetadata, let item = playbackStore.nowPlaying, !item.isVideo else { return nil }
+        let metadata = [item.album, item.year].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return metadata.isEmpty ? nil : metadata
+    }
     var body: some View {
         VStack(spacing: 1) {
             HStack(spacing: 10) {
@@ -1201,15 +1206,15 @@ private struct NativeTabPlayer: View {
                             if dynamicTypeSize < .xxxLarge, placement != .inline, playbackStore.nowPlaying?.isMoviePresentation != true, let artist = playbackStore.nowPlaying?.artist, !artist.isEmpty {
                                 Text(artist).font(showsAlbumMetadata ? .caption2 : .caption).foregroundStyle(.secondary).lineLimit(1)
                             }
-                            if showsAlbumMetadata, let item = playbackStore.nowPlaying, !item.isVideo {
-                                Text([item.album, item.year].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                            if let albumMetadata {
+                                Text(albumMetadata).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                         Spacer(minLength: 0)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel("Now Playing")
                     .accessibilityIdentifier("mini_player_glass")
-                    .accessibilityValue([playbackStore.nowPlaying?.title, playbackStore.nowPlaying?.artist].compactMap { $0 }.joined(separator: ", "))
+                    .accessibilityValue([playbackStore.nowPlaying?.title, playbackStore.nowPlaying?.artist, albumMetadata].compactMap { $0 }.joined(separator: ", "))
                 Button {
                     Task { if playbackStore.playback.isPlaying { await playbackService.pause() } else { await playbackService.play() } }
                 } label: {

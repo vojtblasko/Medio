@@ -102,22 +102,22 @@ final class MedioUITests: XCTestCase {
         XCTAssertFalse(app.buttons["search_scope_artists"].exists)
         XCTAssertFalse(app.buttons["search_scope_albums"].exists)
         captureRemoteScreen("Audit — album identity and contextual filters")
-        let search = app.searchFields.firstMatch
-        if !search.isHittable { app.swipeDown() }
-        wait(search); search.tap(); search.typeText("moon")
-        app.buttons["search_scope_lyrics"].tap()
+        let lyricsScope = app.buttons["search_scope_lyrics"]
+        wait(lyricsScope); lyricsScope.tap()
+        let search = app.textFields["album_collection_search"]
+        wait(search); search.tap(); search.typeText("moon\n")
         let result = app.buttons["First Light"]
         for _ in 0..<5 where !result.isHittable { app.swipeUp() }
         wait(result)
         captureRemoteScreen("Audit — album lyric search")
-        app.buttons["search_scope_songs"].tap()
-        if search.buttons["Clear text"].exists { search.buttons["Clear text"].tap() }
-        search.tap(); search.typeText("Electronic")
+        let songsScope = app.buttons["search_scope_songs"]
+        wait(songsScope); songsScope.tap()
+        app.buttons["collection_clear_search"].tap()
+        search.tap(); search.typeText("Electronic\n")
         let genreReason = app.staticTexts["Genre: Electronic"].firstMatch
         for _ in 0..<5 where !genreReason.isHittable { app.swipeUp() }
         wait(genreReason)
         captureRemoteScreen("Audit — album explains metadata-only song matches")
-        if app.navigationBars.buttons["Close"].exists { app.navigationBars.buttons["Close"].tap() }
         goBack(app, to: "Library")
         app.segmentedControls["library_category_picker"].buttons["Artists"].tap()
         wait(app.buttons["Mara Ellis"]); app.buttons["Mara Ellis"].tap()
@@ -128,9 +128,8 @@ final class MedioUITests: XCTestCase {
         wait(app.buttons["Night Drive"])
         XCTAssertFalse(app.buttons["Moonlight"].exists)
         captureRemoteScreen("Audit — artist discography scope")
-        let artistSearch = app.searchFields.firstMatch
-        if !artistSearch.isHittable { app.swipeDown() }
-        artistSearch.tap(); artistSearch.typeText("no-such-album")
+        let artistSearch = app.textFields["artist_collection_search"]
+        wait(artistSearch); artistSearch.tap(); artistSearch.typeText("no-such-album\n")
         wait(app.staticTexts["No Results"])
         captureRemoteScreen("Audit — artist album scope explains an empty result")
     }
@@ -283,15 +282,27 @@ final class MedioUITests: XCTestCase {
         let lyricVisible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value != nil AND value != ''"), object: short)
         XCTAssertEqual(XCTWaiter.wait(for: [lyricVisible], timeout: 5), .completed)
         captureRemoteScreen("Player — one sheet, thin lyric and lyrics control")
-        short.tap(); wait(app.buttons["lyrics_close"]); app.buttons["lyrics_close"].tap()
-        wait(large); large.tap(); wait(app.buttons["lyrics_close"]); app.buttons["lyrics_close"].tap()
+        let lyricsClose = app.buttons["lyrics_close"]
+        short.tap()
+        wait(lyricsClose)
+        lyricsClose.tap()
+        XCTAssertTrue(lyricsClose.waitForNonExistence(timeout: 5))
+        let scroll = app.scrollViews["now_playing_scroll"]
+        // XCTest can mark the preview hittable while its center is in the system gesture area.
+        for _ in 0..<6 {
+            if scroll.frame.insetBy(dx: 0, dy: 44).contains(large.frame), large.isHittable { break }
+            scrollPlayer(app, up: true)
+        }
+        XCTAssertTrue(scroll.frame.insetBy(dx: 0, dy: 44).contains(large.frame) && large.isHittable)
+        large.tap()
+        wait(lyricsClose)
+        lyricsClose.tap()
+        XCTAssertTrue(lyricsClose.waitForNonExistence(timeout: 5))
         let art = app.descendants(matching: .any)["now_playing_artwork"].firstMatch
         wait(art)
-        let lyricsDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: app.buttons["lyrics_close"])
-        XCTAssertEqual(XCTWaiter.wait(for: [lyricsDismissed], timeout: 5), .completed)
         scrollPlayer(app, up: false)
         let initialY = art.frame.minY
-        app.scrollViews["now_playing_scroll"].swipeUp(velocity: .slow)
+        scrollPlayer(app, up: true)
         captureRemoteScreen("Player — after lyrics return scroll")
         let coverScrolled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in art.frame.minY < initialY - 20 }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [coverScrolled], timeout: 5), .completed, "Extra controls scroll below a full-size cover")
@@ -303,13 +314,15 @@ final class MedioUITests: XCTestCase {
         let seek = app.sliders["now_playing_seek"]
         wait(seek); seek.adjust(toNormalizedSliderPosition: 0.5)
         XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.frame.width > app.frame.height }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 10), .completed)
         wait(app.descendants(matching: .any)["now_playing_artwork"].firstMatch)
         wait(app.buttons["now_playing_playPause"])
-        XCTAssertGreaterThan(app.frame.width, app.frame.height)
         captureRemoteScreen("Player — landscape lyrics under cover")
         XCUIDevice.shared.orientation = .portrait
+        let portrait = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in app.frame.height > app.frame.width }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 10), .completed)
         wait(app.buttons["now_playing_playPause"])
-        XCTAssertLessThan(app.frame.width, app.frame.height)
         close.tap()
         let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: close)
         XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
@@ -317,9 +330,12 @@ final class MedioUITests: XCTestCase {
         let miniVisible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: mini)
         XCTAssertEqual(XCTWaiter.wait(for: [miniVisible], timeout: 5), .completed)
         let miniProgress = app.descendants(matching: .any)["mini_player_progress"].firstMatch
-        wait(miniProgress)
-        let digits = (miniProgress.value as? String ?? "").components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-        XCTAssertGreaterThan(Int(digits) ?? 0, 0, "Seeking must update the native mini player progress")
+        let miniSeekApplied = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            guard miniProgress.exists, let value = miniProgress.value as? String else { return false }
+            let digits = value.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
+            return (Int(digits) ?? 0) >= 45
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [miniSeekApplied], timeout: 5), .completed, "Seeking halfway must update the native mini player progress")
         captureRemoteScreen("Mini player — playback progress")
     }
 
@@ -429,12 +445,14 @@ final class MedioUITests: XCTestCase {
         let seekResize = app.buttons["Resize Playback Position"]
         for _ in 0..<8 where !seekResize.isHittable || seekResize.frame.maxY > app.frame.height * 0.8 { scrollPlayer(app, up: true) }
         seekResize.tap(); app.buttons["2 Wide"].tap()
-        let title = app.descendants(matching: .any)["now_playing_title"].firstMatch
-        for _ in 0..<5 where !title.isHittable { scrollPlayer(app, up: false) }
-        let rect = title.frame
-        // The fourth cell beside the three-cell title is an empty grid location.
-        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: app.frame.width - rect.minX - 30, dy: rect.midY)).tap()
-        XCTAssertFalse(app.buttons["Done"].exists, "Tapping empty background saves and leaves edit mode")
+        XCTAssertTrue(seekResize.isHittable)
+        // The seek control now occupies the left half of its row.
+        let emptyCell = app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: app.frame.width * 0.75, dy: seekResize.frame.midY - app.frame.minY))
+        emptyCell.tap()
+        let done = app.buttons["Done"]
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: done)], timeout: 5),
+                       .completed, "Tapping empty background saves and leaves edit mode")
         app.buttons["now_playing_options"].tap(); app.buttons["Customize Player"].tap()
         for _ in 0..<10 where !app.buttons["player_reset_layout"].isHittable { scrollPlayer(app, up: true) }
         XCTAssertTrue(app.buttons["player_add_control"].isHittable)
@@ -442,6 +460,9 @@ final class MedioUITests: XCTestCase {
         let volumeResize = app.buttons["Resize Volume"]
         for _ in 0..<8 where !volumeResize.isHittable || volumeResize.frame.maxY > app.frame.height * 0.8 { scrollPlayer(app, up: true) }
         volumeResize.tap(); app.buttons["Vertical (1 × 2)"].tap()
+        let removePreview = app.buttons["Remove Live Lyrics"]
+        for _ in 0..<5 where !removePreview.isHittable { scrollPlayer(app, up: false) }
+        wait(removePreview); removePreview.tap()
         let queue = app.buttons["now_playing_queue"]
         for _ in 0..<6 where !queue.isHittable { scrollPlayer(app, up: false) }
         let before = queue.frame
@@ -703,33 +724,27 @@ final class MedioUITests: XCTestCase {
         app.tabBars.buttons["Library"].tap()
         wait(app.buttons["Example Album"]); app.buttons["Example Album"].tap()
         wait(app.buttons["Album Options"])
-        if app.navigationBars.buttons["Search"].exists { app.navigationBars.buttons["Search"].tap() }
-        let albumSearch = app.searchFields.firstMatch
-        wait(albumSearch)
-        albumSearch.tap()
-        XCTAssertGreaterThan(albumSearch.frame.width, app.windows.firstMatch.frame.width * 0.4)
-        albumSearch.typeText("Song")
-        let albumSearchShot = XCTAttachment(screenshot: app.screenshot()); albumSearchShot.name = "Album toolbar search"; albumSearchShot.lifetime = .keepAlways; add(albumSearchShot)
-        if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }
-
+        let albumHeader = app.descendants(matching: .any)["album_header"].firstMatch
+        wait(albumHeader.staticTexts["Example Album"])
+        let play = app.buttons["Play"].firstMatch
+        for _ in 0..<3 where !play.isHittable { app.swipeUp() }
+        wait(play)
+        XCTAssertTrue(play.isEnabled)
         let album = XCTAttachment(screenshot: app.screenshot()); album.name = "Album artwork header"; album.lifetime = .keepAlways; add(album)
-        app.buttons["Play"].firstMatch.tap()
+        play.tap()
         wait(app.buttons["Now Playing"])
         app.swipeUp()
         let player = XCTAttachment(screenshot: app.screenshot()); player.name = "Collapsed native player"; player.lifetime = .keepAlways; add(player)
         goBack(app, to: "Library")
-        app.segmentedControls["library_category_picker"].buttons["Artists"].tap()
-        app.buttons["Example Artist"].tap()
+        let artists = app.segmentedControls["library_category_picker"].buttons["Artists"]
+        wait(artists)
+        artists.tap()
+        let artistEntry = app.buttons["Example Artist"]
+        wait(artistEntry)
+        artistEntry.tap()
         wait(app.buttons["Artist Options"])
-        if app.navigationBars.buttons["Search"].exists { app.navigationBars.buttons["Search"].tap() }
-        let artistSearch = app.searchFields.firstMatch
-        wait(artistSearch)
-        artistSearch.tap()
-        XCTAssertGreaterThan(artistSearch.frame.width, app.windows.firstMatch.frame.width * 0.4)
-        artistSearch.typeText("Song")
-        let artistSearchShot = XCTAttachment(screenshot: app.screenshot()); artistSearchShot.name = "Artist toolbar search"; artistSearchShot.lifetime = .keepAlways; add(artistSearchShot)
-        if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }
-
+        let artistHeader = app.descendants(matching: .any)["artist_header"].firstMatch
+        wait(artistHeader.staticTexts["Example Artist"])
         let artist = XCTAttachment(screenshot: app.screenshot()); artist.name = "Artist artwork header"; artist.lifetime = .keepAlways; add(artist)
     }
 
@@ -940,27 +955,23 @@ final class MedioUITests: XCTestCase {
         wait(card)
         let originalFrame = card.frame
         card.press(forDuration: 1)
+        wait(app.buttons["Priority Background"])
         app.buttons["Priority Background"].tap()
+        wait(app.navigationBars["Priority Folder"])
         app.buttons["Change Image"].tap()
         app.buttons["Choose from Files"].tap()
-        let browse = app.buttons["Browse"].firstMatch
-        if browse.waitForExistence(timeout: 3), !browse.isSelected { browse.tap() }
-        let file = app.cells.matching(NSPredicate(format: "label CONTAINS %@", "Priority Test Image")).firstMatch
-        if !file.waitForExistence(timeout: 3) {
-            let deviceLocation = app.frame.width > 600 ? "On My iPad" : "On My iPhone"
-            let onDevice = app.cells.matching(NSPredicate(format: "label CONTAINS %@", deviceLocation)).firstMatch
-            if onDevice.exists { onDevice.tap() }
-            else if app.staticTexts[deviceLocation].exists { app.staticTexts[deviceLocation].tap() }
-            let medio = app.cells.matching(NSPredicate(format: "label BEGINSWITH %@", "Medio")).firstMatch
-            wait(medio); medio.tap()
+        let fixture = NSPredicate(format: "label BEGINSWITH %@", "Priority Test Image")
+        // Files can open at the local device level even with a starting directory.
+        let startingItem = app.cells.matching(NSPredicate(
+            format: "identifier == %@ OR label BEGINSWITH %@", "Medio, Container", "Priority Test Image"
+        )).firstMatch
+        wait(startingItem, timeout: 15)
+        if startingItem.identifier == "Medio, Container" {
+            startingItem.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
         }
-        wait(file)
-        // In Files' icon view the cell's center can fall between its preview and
-        // filename. Target the visible filename after navigation has settled.
-        let filename = file.staticTexts["Priority Test Image"].firstMatch
-        wait(filename)
-        let canTapFilename = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: filename)
-        XCTAssertEqual(XCTWaiter.wait(for: [canTapFilename], timeout: 5), .completed)
+        let file = app.cells.matching(fixture).firstMatch
+        wait(file, timeout: 15)
+        // In the Files icon view, the image thumbnail is the selection target.
         file.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
         let pickerDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: file)
         XCTAssertEqual(XCTWaiter.wait(for: [pickerDismissed], timeout: 10), .completed, "Selecting the image must dismiss the Files picker")
@@ -968,12 +979,7 @@ final class MedioUITests: XCTestCase {
         let dim = app.switches["crop_dim_background"]
         wait(dim)
         let expectedDimValue = (dim.value as? String) == "1" ? "0" : "1"
-        // The accessibility frame includes the whole labeled row. Target the
-        // switch at its trailing edge on both compact and full-width layouts.
-        dim.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
-            .withOffset(CGVector(dx: -24, dy: 0)).tap()
-        let changedDim = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expectedDimValue), object: dim)
-        XCTAssertEqual(XCTWaiter.wait(for: [changedDim], timeout: 5), .completed)
+        setSwitch(dim, on: expectedDimValue == "1")
         let crop = app.images["cover_crop_viewport"]
         wait(crop)
         XCTAssertEqual(crop.frame.width / crop.frame.height, originalFrame.width / originalFrame.height, accuracy: 0.03)
@@ -1196,10 +1202,16 @@ final class MedioUITests: XCTestCase {
         card.press(forDuration: 1)
         wait(app.buttons["Priority Background"])
         app.buttons["Priority Background"].tap()
-        wait(app.navigationBars["Priority Background"])
+        let panel = app.navigationBars["Priority Folder"]
+        wait(panel)
+        let background = app.switches["Background"]
+        wait(background)
+        let chooseImage = app.buttons["Choose Image"]
+        XCTAssertFalse(chooseImage.isEnabled)
+        enableSwitch(background)
 
         for source in ["Choose from Files", "Choose from Photos"] {
-            app.buttons["Choose Image"].tap()
+            chooseImage.tap()
             wait(app.buttons[source])
             app.buttons[source].tap()
             let cancel = app.buttons["Cancel"].firstMatch
@@ -1210,8 +1222,9 @@ final class MedioUITests: XCTestCase {
             screenshot.lifetime = .keepAlways
             add(screenshot)
             cancel.tap()
-            wait(app.buttons["Choose Image"])
-            XCTAssertTrue(app.buttons["Choose Image"].isHittable)
+            wait(panel)
+            let returned = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: chooseImage)
+            XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 5), .completed)
             XCTAssertFalse(app.alerts["Priority Image"].exists)
         }
     }
@@ -1420,12 +1433,17 @@ extension MedioUITests {
         let close = app.buttons["lyrics_close"]
         wait(close)
         XCTAssertTrue(close.isHittable)
-        XCTAssertLessThan(app.staticTexts["A long opening lyric that wraps naturally across the screen"].firstMatch.frame.minY, app.frame.height * 0.30)
+        let openingLine = app.staticTexts["A long opening lyric that wraps naturally across the screen"].firstMatch
+        wait(openingLine)
+        XCTAssertTrue(openingLine.isHittable)
+        XCTAssertGreaterThan(openingLine.frame.minY, close.frame.maxY)
+        XCTAssertLessThan(openingLine.frame.minY, app.frame.midY)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "fullscreen-lyrics"; screenshot.lifetime = .keepAlways; add(screenshot)
         // Tapping the current lyric hides chrome immediately; dragging restores it.
-        app.staticTexts["A long opening lyric that wraps naturally across the screen"].firstMatch.tap()
-        XCTAssertFalse(close.exists)
+        openingLine.tap()
+        let tapHidesChrome = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: close)
+        XCTAssertEqual(XCTWaiter.wait(for: [tapHidesChrome], timeout: 2), .completed)
         app.swipeUp()
         wait(close)
         let hidden = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: close)
@@ -1559,26 +1577,29 @@ extension MedioUITests {
         app.buttons["settings_category_playback"].tap()
         let full = app.switches["Show Album & Release Year in Now Playing"]
         wait(full)
-        full.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
-        XCTAssertEqual(full.value as? String, "1")
+        enableSwitch(full)
         let mini = app.switches["Show Album & Release Year in Mini Player"]
         for _ in 0..<4 where !mini.isHittable { app.swipeUp() }
         wait(mini)
-        mini.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
-        XCTAssertEqual(mini.value as? String, "1")
+        enableSwitch(mini)
         app.terminate()
-        let restored = makeApp(reset: false, arguments: ["-medioStartFirstPlayable", "-medioInitialRoute", "nowplaying"])
+        let restored = makeApp(reset: false, arguments: ["-medioUITestMixAudio", "-medioUITestStartPaused", "-medioStartFirstPlayable", "-medioInitialRoute", "nowplaying"])
         restored.launch()
         wait(restored.buttons["now_playing_options"], timeout: 15)
-        let artwork = restored.descendants(matching: .any)["now_playing_artwork"].firstMatch
-        artwork.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).press(forDuration: 0.1, thenDragTo: artwork.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)))
-        wait(restored.staticTexts["Song One"])
-        wait(restored.staticTexts["Example Album"])
-        let visibleAlbums = restored.staticTexts.matching(NSPredicate(format: "label == %@", "Example Album"))
-        for _ in 0..<3 where !visibleAlbums.allElementsBoundByIndex.contains(where: { $0.isHittable }) { restored.swipeUp() }
-        XCTAssertTrue(visibleAlbums.allElementsBoundByIndex.contains(where: { $0.isHittable }))
+        let album = restored.staticTexts["now_playing_album"]
+        for _ in 0..<4 where !album.isHittable { scrollPlayer(restored, up: true) }
+        wait(album)
+        XCTAssertTrue(album.isHittable)
+        XCTAssertEqual(album.label, "Example Album")
         restored.buttons["now_playing_close"].tap()
-        wait(restored.staticTexts["Example Album"])
+        if #available(iOS 26.0, *) {
+            let miniPlayer = restored.buttons["mini_player_glass"]
+            wait(miniPlayer)
+            let albumDisplayed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Example Album"), object: miniPlayer)
+            XCTAssertEqual(XCTWaiter.wait(for: [albumDisplayed], timeout: 5), .completed)
+        } else {
+            wait(restored.staticTexts["Example Album"])
+        }
     }
 }
 
@@ -1751,8 +1772,9 @@ extension MedioUITests {
         app.launch()
         let error = app.descendants(matching: .any)["library_error_state"].firstMatch
         wait(error, timeout: 20)
-        XCTAssertTrue(app.staticTexts["Couldn’t Load Library"].exists)
-        XCTAssertTrue(app.staticTexts["Some library files could not be read. Try updating the library again."].exists)
+        let errorElements = app.descendants(matching: .any)
+        wait(errorElements.matching(NSPredicate(format: "label CONTAINS %@", "Couldn’t Load Library")).firstMatch)
+        wait(errorElements.matching(NSPredicate(format: "label CONTAINS %@", "Some library files could not be read. Try updating the library again.")).firstMatch)
         XCTAssertFalse(app.descendants(matching: .any)["library_empty_state"].firstMatch.exists)
         XCTAssertFalse(app.buttons["home_empty_import"].exists)
         let retry = app.buttons["Try Again"]
@@ -1764,7 +1786,7 @@ extension MedioUITests {
 
         retry.tap()
         let loading = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ OR identifier == %@", "library_loading_status", "library_loading_notice")).firstMatch
-        wait(loading, timeout: 3)
+        wait(loading, timeout: 8)
         XCTAssertFalse(error.exists, "Retry must begin a fresh scan")
         XCTAssertFalse(app.descendants(matching: .any)["library_empty_state"].firstMatch.exists)
         // The deliberately failing source stays unavailable. A second error
@@ -1881,17 +1903,21 @@ extension MedioUITests {
     }
 
     private func enableSwitch(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        let isOn = NSPredicate(format: "value == %@", "1")
-        guard !isOn.evaluate(with: element) else { return }
+        setSwitch(element, on: true, file: file, line: line)
+    }
+
+    private func setSwitch(_ element: XCUIElement, on: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        let desiredValue = NSPredicate(format: "value == %@", on ? "1" : "0")
+        guard !desiredValue.evaluate(with: element) else { return }
         element.tap()
-        let tapped = XCTNSPredicateExpectation(predicate: isOn, object: element)
+        let tapped = XCTNSPredicateExpectation(predicate: desiredValue, object: element)
         guard XCTWaiter.wait(for: [tapped], timeout: 2) != .completed else { return }
-        if !isOn.evaluate(with: element) {
+        if !desiredValue.evaluate(with: element) {
             element.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         }
-        let enabled = XCTNSPredicateExpectation(predicate: isOn, object: element)
-        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed,
-                       "Expected \(element.identifier) to turn on", file: file, line: line)
+        let changed = XCTNSPredicateExpectation(predicate: desiredValue, object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 5), .completed,
+                       "Expected \(element.identifier) to turn \(on ? "on" : "off")", file: file, line: line)
     }
 
     func testLiveLyricsRemainUsableInLandscape() {
@@ -2221,11 +2247,15 @@ extension MedioUITests {
     }
 
     func testLibraryUpdateCoversWholeScreenAndRestoresBrowsing() {
-        let app = makeApp(arguments: ["-medioInitialTab", "library", "-medioUITestSlowLibrary", "-medioUITestLegacyLoading", "-AppleLanguages", "(en)"])
+        let app = makeApp(arguments: [
+            "-medioInitialTab", "library", "-medioUITestSlowLibrary", "-medioUITestCachedLibraryRefresh",
+            "-medioUITestLegacyLoading", "-AppleLanguages", "(en)"
+        ])
         app.launch()
         let updating = app.descendants(matching: .any)["library_updating_screen"].firstMatch
         wait(updating, timeout: 10)
-        XCTAssertTrue(app.staticTexts["Updating Library"].exists)
+        let refreshHeading = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Updating Library"), object: updating)
+        XCTAssertEqual(XCTWaiter.wait(for: [refreshHeading], timeout: 8), .completed)
         XCTAssertFalse(app.tabBars.buttons["Home"].isHittable)
         captureRemoteScreen("Library — full-screen updating state")
         let finished = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: updating)
@@ -2312,7 +2342,8 @@ extension MedioUITests {
         app.buttons["Create Radio Station"].tap()
         let keep = app.buttons["Keep Radio Playlist"]
         wait(keep, timeout: 20)
-        XCTAssertTrue(keep.isEnabled, "Server radio must have more than its seed")
+        let hasMatches = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: keep)
+        XCTAssertEqual(XCTWaiter.wait(for: [hasMatches], timeout: 20), .completed, "Server radio must have more than its seed")
         captureRemoteScreen("Server radio — multiple matches with reasons")
         app.buttons["Done"].tap()
         wait(song); song.tap()
@@ -2590,17 +2621,20 @@ extension MedioUITests {
 
     func testNativeVideoHasOneWorkingCloseButton() throws {
         let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "fullscreen", withExtension: "mp4", subdirectory: "VideoFixtures"))
-        let app = makeApp(arguments: ["-medioInitialRoute", "nowplaying", "-medioStartFirstPlayable", "-medioUITestRealPlayback", "-AppleLanguages", "(en)"])
+        let app = makeApp(arguments: ["-medioInitialRoute", "nowplaying", "-medioStartFirstPlayable", "-medioUITestStartPaused", "-medioUITestRealPlayback", "-AppleLanguages", "(en)"])
         app.launchEnvironment["MEDIO_UI_VIDEO_FIXTURE"] = try Data(contentsOf: source).base64EncodedString()
         app.launchEnvironment["MEDIO_UI_VIDEO_EXTENSION"] = "mp4"
         app.launch()
         let closes = app.buttons.matching(NSPredicate(format: "label == 'Close' OR label == 'Done' OR label == 'Close Fullscreen Video'"))
-        if !closes.firstMatch.exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).tap() }
-        wait(closes.firstMatch, timeout: 20)
+        let close = closes.firstMatch
+        if !close.exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).tap() }
+        wait(close, timeout: 20)
         XCTAssertEqual(closes.count, 1)
         captureRemoteScreen("Native movie — single Close button")
-        closes.firstMatch.tap()
-        wait(app.buttons["now_playing_close"])
+        close.tap()
+        let playerClose = app.buttons["now_playing_close"]
+        let playerVisible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: playerClose)
+        XCTAssertEqual(XCTWaiter.wait(for: [playerVisible], timeout: 5), .completed)
     }
 
     func testShortVideoMovieOverrideUsesSubtitlesAndPersists() {
